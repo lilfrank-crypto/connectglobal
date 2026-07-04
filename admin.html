@@ -797,6 +797,19 @@
       });
     },
 
+    // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
+    async setUserStatus(userEmail, status) {
+      await setDoc(doc(db, 'userStatus', userEmail), { status });
+    },
+
+    listenAllUserStatus(callback) {
+      return onSnapshot(collection(db, 'userStatus'), (snap) => {
+        const result = {};
+        snap.forEach(d => { result[d.id] = d.data().status; });
+        callback(result);
+      });
+    },
+
     async saveProfileEdit(profileId, data) {
       await setDoc(doc(db, 'profileEdits', String(profileId)), data);
     },
@@ -882,6 +895,7 @@ let adminState = {
 
   pendingUnlocks: [], // { userId, userName, phone, time } — users who paid, waiting for admin unlock
   unlockedUsers: {}, // userId -> true
+  userStatuses: {}, // userEmail -> 'active' | 'suspended'
 
   activeConv: null,
   replyText: '',
@@ -1883,9 +1897,26 @@ function saveUser(userId) {
 
 function toggleUserStatus(userId) {
   const user = adminState.users.find(u=>u.id===userId);
-  if (user) {
-    user.status = user.status === 'active' ? 'inactive' : 'active';
-    showAdminToast(`✅ User ${user.name} ${user.status}`);
+  if (!user) return;
+
+  const newStatus = user.status === 'active' ? 'inactive' : 'active';
+  user.status = newStatus; // optimistic local update
+
+  if (window.CGFirestore && user.email) {
+    const firestoreValue = newStatus === 'inactive' ? 'suspended' : 'active';
+    window.CGFirestore.setUserStatus(user.email, firestoreValue)
+      .then(() => {
+        showAdminToast(`✅ User ${user.name} ${newStatus === 'inactive' ? 'suspended' : 'activated'}`);
+        render();
+      })
+      .catch(e => {
+        console.error('Status write FAILED:', e);
+        user.status = user.status === 'active' ? 'inactive' : 'active'; // revert
+        showAdminToast('Error updating status: ' + e.message);
+        render();
+      });
+  } else {
+    showAdminToast('⚠️ Status updated locally only (no email on record)');
     render();
   }
 }
@@ -2002,7 +2033,7 @@ function setupAdminFirestoreListeners() {
           email: conv.userEmail,
           phone: 'N/A',
           joined: new Date().toLocaleDateString(),
-          status: 'active',
+          status: adminState.userStatuses[conv.userEmail] === 'suspended' ? 'inactive' : 'active',
           balance: 0,
           msgCount: msgCount,
           unlockedCount: 0,
@@ -2031,6 +2062,16 @@ function setupAdminFirestoreListeners() {
     render();
   });
   adminUnsubscribers.push(unsubUnlocked);
+
+  // Account statuses (suspend/activate) — real-time, synced across admin sessions and devices
+  const unsubStatuses = window.CGFirestore.listenAllUserStatus((statuses) => {
+    adminState.userStatuses = statuses;
+    adminState.users.forEach(u => {
+      u.status = statuses[u.email] === 'suspended' ? 'inactive' : 'active';
+    });
+    render();
+  });
+  adminUnsubscribers.push(unsubStatuses);
 
   // Profile edits — real-time
   const unsubEdits = window.CGFirestore.listenProfileEdits((edits) => {

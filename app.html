@@ -1256,6 +1256,27 @@
       });
     },
 
+    // Withdrawal requests: pendingWithdrawals/{userEmail}_{timestamp}
+    async addPendingWithdrawal(data) {
+      const id = data.userEmail + '_' + Date.now();
+      await setDoc(doc(db, 'pendingWithdrawals', id), {
+        ...data,
+        status: 'awaiting_fee',
+        createdAt: serverTimestamp()
+      });
+      return id;
+    },
+
+    // Live-watch this user's own pending withdrawal (there should only ever be one at a time)
+    listenMyPendingWithdrawal(userEmail, callback) {
+      const q = query(collection(db, 'pendingWithdrawals'), where('userEmail', '==', userEmail));
+      return onSnapshot(q, (snap) => {
+        let found = null;
+        snap.forEach(d => { found = { _id: d.id, ...d.data() }; });
+        callback(found);
+      });
+    },
+
     // Profile edits: profileEdits/{profileId}
     async saveProfileEdit(profileId, data) {
       await setDoc(doc(db, 'profileEdits', String(profileId)), data);
@@ -1461,6 +1482,9 @@ let state = {
   stkSent: false,
   toast: null,
   balanceUSD: 0,
+  showWithdraw: false,
+  withdrawStkSent: false,
+  myPendingWithdrawal: null, // synced live from Firestore
   profileName: '',
   profileEmail: '',
   profileBio: '',
@@ -1661,6 +1685,7 @@ function renderApp() {
     
     ${state.selectedProfile ? renderProfileModal() : ''}
     ${state.paywall ? renderPaywallModal() : ''}
+    ${state.showWithdraw ? renderWithdrawModal() : ''}
     ${state.toast ? `<div class="toast">${state.toast}</div>` : ''}
   </div>
   `;
@@ -1759,6 +1784,138 @@ function renderProfileModal() {
   `;
 }
 
+function renderWithdrawModal() {
+  const balance = state.balanceUSD || 0;
+  return `
+  <div class="modal-overlay" onclick="closeWithdraw(event)">
+    <div class="paywall-modal" onclick="event.stopPropagation()">
+      <div class="paywall-icon">💸</div>
+      <div class="paywall-title">Withdraw Funds</div>
+      <div class="paywall-text">Your balance: <strong>$${balance.toFixed(2)}</strong>. A KSh 50 processing fee applies to every withdrawal request, charged via M-Pesa before your request is sent for approval.</div>
+
+      ${!state.withdrawStkSent ? `
+        <div class="form-group" style="text-align:left;margin-bottom:12px;">
+          <label class="form-label">Amount to withdraw (USD)</label>
+          <input type="number" class="form-input" id="withdraw-amount" placeholder="0.00" min="0.01" max="${balance}" step="0.01">
+        </div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:8px;text-align:left;">Enter your Safaricom M-Pesa number (to pay the KSh 50 fee):</p>
+        <div class="phone-input-group">
+          <input type="text" class="form-input country-code" value="+254" readonly>
+          <input type="tel" class="form-input" id="withdraw-phone" placeholder="7XX XXX XXX" style="flex:1" maxlength="9">
+        </div>
+        <button class="btn-primary" onclick="initiateWithdrawFee()">📱 Pay KSh 50 fee &amp; Request Withdrawal</button>
+        <button class="btn-close" onclick="closeWithdraw(null)" style="width:100%;margin-top:10px;">Cancel</button>
+      ` : `
+        <div class="stk-status">
+          📱 Payment request sent to your phone!<br>
+          <strong>Enter your M-Pesa PIN to pay the KSh 50 fee.</strong>
+        </div>
+        <div style="margin-top:16px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2);border-radius:12px;padding:14px;font-size:13px;color:rgba(226,226,240,0.7);line-height:1.6;">
+          ⏳ Once the fee is confirmed, our team will manually verify and process your withdrawal payout.
+        </div>
+        <button class="btn-close" onclick="closeWithdraw(null)" style="width:100%;margin-top:14px;">Close</button>
+      `}
+    </div>
+  </div>
+  `;
+}
+
+function renderPendingWithdrawalBanner() {
+  const w = state.myPendingWithdrawal;
+  if (!w) return '';
+  return `
+  <div style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);border-radius:16px;padding:16px;margin-bottom:20px;font-size:13px;color:rgba(226,226,240,0.85);">
+    ⏳ Withdrawal of <strong>$${Number(w.amount).toFixed(2)}</strong> is pending admin review. You can't request another withdrawal until this one is processed.
+  </div>
+  `;
+}
+
+function closeWithdraw(e) {
+  if (e && e.target !== e.currentTarget) return;
+  state.showWithdraw = false;
+  state.withdrawStkSent = false;
+  render();
+}
+
+function openWithdraw() {
+  if (state.myPendingWithdrawal) {
+    showToast('⏳ You already have a withdrawal pending review.');
+    return;
+  }
+  if ((state.balanceUSD || 0) <= 0) {
+    showToast('⚠️ You have no balance available to withdraw.');
+    return;
+  }
+  state.showWithdraw = true;
+  state.withdrawStkSent = false;
+  render();
+}
+
+async function initiateWithdrawFee() {
+  const amountInput = document.getElementById('withdraw-amount');
+  const phoneInput = document.getElementById('withdraw-phone');
+  const amount = parseFloat(amountInput?.value || 0);
+  const phone = phoneInput?.value?.trim();
+
+  if (!amount || amount <= 0) {
+    showToast('⚠️ Enter a valid amount to withdraw');
+    return;
+  }
+  if (amount > (state.balanceUSD || 0)) {
+    showToast('⚠️ You cannot withdraw more than your balance');
+    return;
+  }
+  if (!phone || phone.length < 9) {
+    showToast('⚠️ Enter a valid Safaricom number');
+    return;
+  }
+
+  showToast('⏳ Sending M-Pesa prompt for the KSh 50 fee...');
+
+  // Save the withdrawal request to Firestore so admin sees it in real-time
+  try {
+    if (window.CGFirestore) {
+      await window.CGFirestore.addPendingWithdrawal({
+        userEmail: state.currentUser.email,
+        userName: state.currentUser.name,
+        amount: amount,
+        phone: phone
+      });
+    }
+  } catch(e) { console.log('Pending withdrawal save error:', e); }
+
+  // Charge the KSh 50 fee via M-Pesa STK push
+  try {
+    const res = await fetch('/api/stk-push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: phone,
+        amount: 50,
+        reference: 'CGLOBAL-WD-FEE',
+        userEmail: state.currentUser?.email || '',
+        userName: state.currentUser?.name || ''
+      })
+    });
+    const data = await res.json();
+
+    if (!data.success) {
+      showToast('⚠️ ' + (data.error || 'Payment request failed — try again'));
+      state.withdrawStkSent = false;
+      render();
+      return;
+    }
+  } catch(e) {
+    showToast('⚠️ Network error — try again');
+    state.withdrawStkSent = false;
+    render();
+    return;
+  }
+
+  state.withdrawStkSent = true;
+  render();
+}
+
 function renderPaywallModal() {
   return `
   <div class="modal-overlay" onclick="closePaywall(event)">
@@ -1846,7 +2003,7 @@ function renderChatWindow() {
   if (!p) return '';
   const msgs = state.conversations[p.id] || [];
   const count = state.messageCounts[p.id] || 0;
-  const unlocked = state.unlockedProfiles[p.id];
+  const unlocked = state.unlockedProfiles[p.id] || state.unlockedGlobal;
   
   return `
   <div class="chat-window">
@@ -1858,7 +2015,7 @@ function renderChatWindow() {
         <div class="chat-header-status">${p.online?'🟢 Online now':'⚪ Last seen recently'}</div>
       </div>
       <div style="font-size:13px;color:var(--muted);">
-        ${!unlocked ? `${3-count} free msg${3-count!==1?'s':''} left` : '✨ Full access'}
+        ${!unlocked ? `${Math.max(0,3-count)} free msg${Math.max(0,3-count)!==1?'s':''} left` : '✨ Full access'}
       </div>
     </div>
     
@@ -1903,7 +2060,10 @@ function renderDashboard() {
       <div class="balance-label">💵 Account Balance</div>
       <div class="balance-amount">$${state.balanceUSD.toFixed(2)}</div>
       <div class="balance-sub">✓ Account Active</div>
+      <button class="btn-primary" onclick="openWithdraw()" style="margin-top:14px;width:100%;">💸 Withdraw</button>
     </div>
+
+    ${renderPendingWithdrawalBanner()}
     
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:24px;" class="stats-grid-mobile">
       <div class="stat-box" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;text-align:center;">
@@ -2319,6 +2479,12 @@ function setupFirestoreListeners() {
       Object.keys(state.conversations).forEach(pid => state.unlockedProfiles[pid] = true);
       showToast('🎉 Your access has been unlocked! Chat freely!');
       render();
+    } else if (!unlocked && state.unlockedGlobal) {
+      // Admin revoked access — re-lock the paywall immediately
+      state.unlockedGlobal = false;
+      state.unlockedProfiles = {};
+      showToast('🔒 Your full access has been revoked.');
+      render();
     }
   });
   firestoreUnsubscribers.push(unsubUnlock);
@@ -2338,6 +2504,13 @@ function setupFirestoreListeners() {
     }
   });
   firestoreUnsubscribers.push(unsubBalance);
+
+  // Listen for my own pending withdrawal request (if any)
+  const unsubWithdraw = window.CGFirestore.listenMyPendingWithdrawal(email, (pending) => {
+    state.myPendingWithdrawal = pending;
+    render();
+  });
+  firestoreUnsubscribers.push(unsubWithdraw);
 
   // Listen for profile edits (global, applies to all users)
   const unsubEdits = window.CGFirestore.listenProfileEdits((edits) => {

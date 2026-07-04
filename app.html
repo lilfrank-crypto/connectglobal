@@ -1249,6 +1249,13 @@
       });
     },
 
+    // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
+    listenUserStatus(userEmail, callback) {
+      return onSnapshot(doc(db, 'userStatus', userEmail), (snap) => {
+        callback(snap.exists() ? snap.data().status : 'active');
+      });
+    },
+
     // Profile edits: profileEdits/{profileId}
     async saveProfileEdit(profileId, data) {
       await setDoc(doc(db, 'profileEdits', String(profileId)), data);
@@ -1448,6 +1455,7 @@ let state = {
   unlockedGlobal: false, // true once admin confirms M-Pesa payment
   filter: 'All',
   shuffleSeed: Math.floor(Math.random() * 1000000),
+  suspended: false,    // true if admin has locked/suspended this account
   paywall: null,       // profileId pending unlock
   paywallPhone: '',
   stkSent: false,
@@ -1499,6 +1507,8 @@ function render() {
     app.innerHTML = renderSessionLoading();
   } else if (state.view === 'auth') {
     app.innerHTML = renderAuth();
+  } else if (state.suspended) {
+    app.innerHTML = renderSuspended();
   } else {
     app.innerHTML = renderApp();
   }
@@ -1526,6 +1536,19 @@ function renderSessionLoading() {
     </div>
   </div>
   <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
+  `;
+}
+
+function renderSuspended() {
+  return `
+  <div class="auth-screen">
+    <div class="auth-card" style="text-align:center;">
+      <div style="font-size:48px;margin-bottom:12px;">🔒</div>
+      <div class="logo" style="margin-bottom:8px;">Account Suspended</div>
+      <div class="auth-subtitle" style="margin-bottom:24px;">Your account has been temporarily locked by an administrator. If you believe this is a mistake, please contact support.</div>
+      <button class="btn-primary" onclick="doLogout()" style="width:100%;">Log Out</button>
+    </div>
+  </div>
   `;
 }
 
@@ -2299,6 +2322,13 @@ function setupFirestoreListeners() {
     }
   });
   firestoreUnsubscribers.push(unsubUnlock);
+
+  // Listen for account status (admin can suspend/lock accounts)
+  const unsubStatus = window.CGFirestore.listenUserStatus(email, (status) => {
+    state.suspended = (status === 'suspended' || status === 'inactive');
+    render();
+  });
+  firestoreUnsubscribers.push(unsubStatus);
 
   // Listen for balance updates from admin — reflects instantly on user's dashboard
   const unsubBalance = window.CGFirestore.listenUserBalance(email, (balance) => {

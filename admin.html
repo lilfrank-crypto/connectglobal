@@ -388,6 +388,30 @@
   .conv-name { font-size: 13px; font-weight: 600; }
   .conv-preview { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
 
+  .unread-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent2);
+    margin-left: 6px;
+    vertical-align: middle;
+  }
+
+  .user-avatar-circle {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: linear-gradient(135deg,var(--accent),var(--accent2));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 700;
+    color: white;
+    flex-shrink: 0;
+  }
+
   /* REPLY PANEL */
   .reply-panel {
     display: flex;
@@ -716,7 +740,7 @@
   import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
   import {
     getFirestore, collection, doc, setDoc, getDoc, getDocs,
-    onSnapshot, query, orderBy, serverTimestamp, deleteDoc, updateDoc
+    onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
   const firebaseConfig = {
@@ -823,6 +847,26 @@
       await deleteDoc(doc(db, 'pendingWithdrawals', docId));
     },
 
+    // Fully wipe a user's data from Firestore (conversations, status, balance, unlock, pending requests).
+    // Note: this does NOT delete their Firebase Authentication login — that requires a server-side
+    // Admin SDK call. This removes them from the dashboard and erases their in-app data/history.
+    async deleteUserAccount(userEmail) {
+      await Promise.all([
+        deleteDoc(doc(db, 'unlockedUsers', userEmail)).catch(()=>{}),
+        deleteDoc(doc(db, 'userStatus', userEmail)).catch(()=>{}),
+        deleteDoc(doc(db, 'userBalances', userEmail)).catch(()=>{}),
+      ]);
+
+      const convSnap = await getDocs(query(collection(db, 'conversations'), where('userEmail','==',userEmail)));
+      await Promise.all(convSnap.docs.map(d => deleteDoc(d.ref)));
+
+      const puSnap = await getDocs(query(collection(db, 'pendingUnlocks'), where('userId','==',userEmail)));
+      await Promise.all(puSnap.docs.map(d => deleteDoc(d.ref)));
+
+      const pwSnap = await getDocs(query(collection(db, 'pendingWithdrawals'), where('userEmail','==',userEmail)));
+      await Promise.all(pwSnap.docs.map(d => deleteDoc(d.ref)));
+    },
+
     async saveProfileEdit(profileId, data) {
       await setDoc(doc(db, 'profileEdits', String(profileId)), data);
     },
@@ -912,6 +956,8 @@ let adminState = {
   pendingWithdrawals: [], // { userEmail, userName, amount, phone } — awaiting fee verification + payout
 
   activeConv: null,
+  activeMsgUser: null, // userEmail whose profile-conversations are being browsed
+  lastSeenConv: (() => { try { return JSON.parse(localStorage.getItem('cg_admin_lastseen') || '{}'); } catch(e) { return {}; } })(),
   replyText: '',
   modal: null, // { type, data }
   toast: null,
@@ -942,6 +988,13 @@ function render() {
   // Scroll messages
   const msgs = document.getElementById('admin-messages');
   if (msgs) msgs.scrollTop = msgs.scrollHeight;
+}
+
+function getUnreadConvCount() {
+  return Object.keys(adminState.conversations).filter(key => {
+    const c = adminState.conversations[key];
+    return c && c.messages && c.messages.length > 0 && convIsUnread(key, c);
+  }).length;
 }
 
 function renderLogin() {
@@ -985,7 +1038,7 @@ function renderAdmin() {
       </button>
       <button class="nav-link ${adminState.page==='messages'?'active':''}" onclick="setPage('messages')">
         <span>💬</span> Messages
-        <span class="badge">${Object.keys(adminState.conversations).length}</span>
+        <span class="badge">${getUnreadConvCount()}</span>
       </button>
       
       <div class="nav-section">Management</div>
@@ -1028,7 +1081,7 @@ function renderAdmin() {
       </button>
       <button class="admin-bottom-nav-item ${adminState.page==='messages'?'active':''}" onclick="setPage('messages')">
         <span class="icon">💬</span>Messages
-        ${Object.keys(adminState.conversations).length > 0 ? `<span class="admin-bottom-badge">${Object.keys(adminState.conversations).length}</span>` : ''}
+        ${getUnreadConvCount() > 0 ? `<span class="admin-bottom-badge">${getUnreadConvCount()}</span>` : ''}
       </button>
       <button class="admin-bottom-nav-item ${adminState.page==='users'?'active':''}" onclick="setPage('users')">
         <span class="icon">👥</span>Users
@@ -1108,7 +1161,7 @@ function renderOverview(revenue, activeUsers, convs) {
           <thead><tr><th>User</th><th>Profile</th><th>Messages</th></tr></thead>
           <tbody>
             ${Object.values(adminState.conversations).map(c => `
-            <tr style="cursor:pointer;" onclick="setPage('messages');adminState.activeConv='${Object.keys(adminState.conversations).find(k=>adminState.conversations[k]===c)}';render()">
+            <tr style="cursor:pointer;" onclick="setPage('messages');openMsgUser('${c.userEmail}');openConv('${Object.keys(adminState.conversations).find(k=>adminState.conversations[k]===c)}')">
               <td><div class="user-cell"><img class="user-avatar-sm" src="${c.profilePhoto}" onerror="this.style.display='none'">${c.userName}</div></td>
               <td style="color:var(--accent2);">${c.profileName}</td>
               <td>${c.messages.length}</td>
@@ -1141,6 +1194,36 @@ function renderOverview(revenue, activeUsers, convs) {
   `;
 }
 
+function convTime(c) {
+  if (c.updatedAt?.toDate) return c.updatedAt.toDate().getTime();
+  const last = c.messages && c.messages[c.messages.length-1];
+  return last?.time ? new Date(last.time).getTime() : 0;
+}
+
+function convIsUnread(key, c) {
+  const last = c.messages && c.messages[c.messages.length-1];
+  if (!last || last.role !== 'user') return false; // last message was admin's reply — nothing pending
+  const seen = adminState.lastSeenConv[key] || 0;
+  return convTime(c) > seen;
+}
+
+function markConvSeen(key) {
+  adminState.lastSeenConv[key] = Date.now();
+  try { localStorage.setItem('cg_admin_lastseen', JSON.stringify(adminState.lastSeenConv)); } catch(e) {}
+}
+
+function openMsgUser(userEmail) {
+  adminState.activeMsgUser = userEmail;
+  adminState.activeConv = null;
+  render();
+}
+
+function openConv(key) {
+  adminState.activeConv = key;
+  markConvSeen(key);
+  render();
+}
+
 function renderMessages() {
   const convKeys = Object.keys(adminState.conversations);
   const isMobile = typeof window !== 'undefined' && window.innerWidth <= 900;
@@ -1154,6 +1237,30 @@ function renderMessages() {
     `;
   }
 
+  // Group conversations by user
+  const userGroups = {};
+  convKeys.forEach(key => {
+    const c = adminState.conversations[key];
+    if (!c || !c.messages || c.messages.length === 0) return;
+    if (!userGroups[c.userEmail]) {
+      userGroups[c.userEmail] = { userEmail: c.userEmail, userName: c.userName, convKeys: [], latestTime: 0, hasUnread: false };
+    }
+    const g = userGroups[c.userEmail];
+    g.convKeys.push(key);
+    const t = convTime(c);
+    if (t > g.latestTime) g.latestTime = t;
+    if (convIsUnread(key, c)) g.hasUnread = true;
+  });
+  const sortedUsers = Object.values(userGroups).sort((a,b) => b.latestTime - a.latestTime);
+
+  const showingProfileList = !!adminState.activeMsgUser;
+  const activeGroup = showingProfileList ? userGroups[adminState.activeMsgUser] : null;
+
+  // If the user we were browsing has no conversations left (e.g. deleted), fall back to the users list
+  if (showingProfileList && !activeGroup) {
+    adminState.activeMsgUser = null;
+  }
+
   return `
   <div>
     <div class="page-header">
@@ -1163,32 +1270,50 @@ function renderMessages() {
     
     <div class="chat-panel">
       <div class="conv-list">
-        <div style="padding:12px 16px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">
-          Active Conversations (${convKeys.length})
-        </div>
-        ${convKeys.map(key => {
-          const c = adminState.conversations[key];
-          if (!c || !c.messages) return '';
-          const last = c.messages[c.messages.length-1];
-          const lastContent = last?.content?.startsWith('__img__') ? '📷 Photo' : (last?.content || 'No messages');
-          return `
-          <div class="conv-item ${adminState.activeConv===key?'active':''}" onclick="adminState.activeConv='${key}';render()">
-            <img class="conv-avatar" src="${c.profilePhoto}" alt="${c.profileName}" onerror="this.style.display='none'">
-            <div style="flex:1;min-width:0;">
-              <div class="conv-name">${c.userName}</div>
-              <div style="font-size:10px;color:var(--accent2);">as ${c.profileName}</div>
-              <div class="conv-preview">${lastContent}</div>
-            </div>
+        ${!activeGroup ? `
+          <div style="padding:12px 16px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">
+            Users (${sortedUsers.length})
           </div>
-          `;
-        }).join('')}
-        ${convKeys.length === 0 ? '<div class="empty-state"><div class="empty-icon">💬</div><p>No conversations yet</p></div>' : ''}
+          ${sortedUsers.map(g => `
+          <div class="conv-item" onclick="openMsgUser('${g.userEmail}')">
+            <div class="user-avatar-circle">${(g.userName||'?')[0].toUpperCase()}</div>
+            <div style="flex:1;min-width:0;">
+              <div class="conv-name">${g.userName}${g.hasUnread ? '<span class="unread-dot"></span>' : ''}</div>
+              <div class="conv-preview">${g.convKeys.length} conversation${g.convKeys.length!==1?'s':''}</div>
+            </div>
+            <div style="font-size:10px;color:var(--muted);flex-shrink:0;">${formatAdminTime(g.latestTime)}</div>
+          </div>
+          `).join('')}
+          ${sortedUsers.length === 0 ? '<div class="empty-state"><div class="empty-icon">💬</div><p>No conversations yet</p></div>' : ''}
+        ` : `
+          <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;">
+            <button onclick="adminState.activeMsgUser=null;adminState.activeConv=null;render()" style="background:none;border:none;color:var(--accent2);font-size:13px;font-weight:600;cursor:pointer;padding:0;">← All Users</button>
+          </div>
+          <div style="padding:10px 16px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);">
+            ${activeGroup.userName}'s conversations
+          </div>
+          ${activeGroup.convKeys.map(key => {
+            const c = adminState.conversations[key];
+            const last = c.messages[c.messages.length-1];
+            const lastContent = last?.content?.startsWith('__img__') ? '📷 Photo' : (last?.content || 'No messages');
+            const unread = convIsUnread(key, c);
+            return `
+            <div class="conv-item ${adminState.activeConv===key?'active':''}" onclick="openConv('${key}')">
+              <img class="conv-avatar" src="${c.profilePhoto}" alt="${c.profileName}" onerror="this.style.display='none'">
+              <div style="flex:1;min-width:0;">
+                <div class="conv-name">as ${c.profileName}${unread ? '<span class="unread-dot"></span>' : ''}</div>
+                <div class="conv-preview">${lastContent}</div>
+              </div>
+            </div>
+            `;
+          }).join('')}
+        `}
       </div>
       
       ${adminState.activeConv ? renderReplyPanel(false) : `
         <div style="flex:1;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);">
           <div style="font-size:48px;opacity:0.3;">💬</div>
-          <div>Select a conversation to reply</div>
+          <div>${activeGroup ? 'Select a conversation to reply' : 'Select a user to view their conversations'}</div>
         </div>
       `}
     </div>
@@ -1336,18 +1461,19 @@ function renderUsers() {
               <button class="action-btn success" onclick="showEditBalance(${u.id})" style="margin-left:6px;">Edit</button>
             </td>
             <td>
-              ${adminState.unlockedUsers[u.id] 
+              ${adminState.unlockedUsers[u.email] 
                 ? '<span class="status-badge unlocked">✓ Unlocked</span>' 
                 : '<span class="status-badge inactive">Locked</span>'}
-              <button class="action-btn ${adminState.unlockedUsers[u.id]?'danger':'success'}" 
-                onclick="${adminState.unlockedUsers[u.id]?`revokeAccess(${u.id})`:`grantAccess(${u.id})`}" style="margin-left:6px;">
-                ${adminState.unlockedUsers[u.id]?'Revoke':'Unlock'}
+              <button class="action-btn ${adminState.unlockedUsers[u.email]?'danger':'success'}" 
+                onclick="${adminState.unlockedUsers[u.email]?`revokeAccess(${u.id})`:`grantAccess(${u.id})`}" style="margin-left:6px;">
+                ${adminState.unlockedUsers[u.email]?'Revoke':'Unlock'}
               </button>
             </td>
             <td style="font-size:12px;color:var(--muted);">${u.lastActive}</td>
             <td>
               <button class="action-btn edit" onclick="showEditUser(${u.id})">Edit</button>
               <button class="action-btn danger" onclick="toggleUserStatus(${u.id})">${u.status==='active'?'Suspend':'Activate'}</button>
+              <button class="action-btn danger" onclick="deleteUser(${u.id})">🗑 Delete</button>
             </td>
           </tr>
           `).join('')}
@@ -1485,7 +1611,7 @@ function renderTransactions() {
         <tbody>
           ${adminState.transactions.map(t => `
           <tr>
-            <td style="font-family:monospace;font-size:12px;color:var(--accent2);">${t.id}</td>
+            <td style="font-family:monospace;font-size:12px;color:var(--accent2);">${t._id || '—'}</td>
             <td style="font-weight:600;">${t.user}</td>
             <td style="font-size:12px;color:var(--muted);">${t.phone}</td>
             <td style="font-weight:700;color:var(--success);">KSh ${t.amount}</td>
@@ -1503,8 +1629,7 @@ function renderTransactions() {
       <div>
         <div style="font-weight:600;font-size:13px;">M-Pesa Integration Status</div>
         <div style="font-size:12px;color:var(--muted);margin-top:3px;">
-          Sandbox mode active. Consumer Key: LSWFnjLukSjd...  · Short Code: 174379 (Sandbox Default)
-          <br>Real transactions will appear here once production keys are configured.
+          Live via PayHero. Transactions above are real M-Pesa STK push payments processed through your PayHero account.
         </div>
       </div>
     </div>
@@ -1909,23 +2034,46 @@ function rejectWithdrawal(index) {
 }
 
 function grantAccess(userId) {
-  adminState.unlockedUsers[userId] = true;
-  if (window.CGFirestore) {
-    window.CGFirestore.setUnlocked(userId, true).catch(e => console.log(e));
+  const user = adminState.users.find(u=>u.id===userId);
+  if (!user) return;
+  adminState.unlockedUsers[user.email] = true;
+  if (window.CGFirestore && user.email) {
+    window.CGFirestore.setUnlocked(user.email, true).catch(e => console.log(e));
   }
-  const user = adminState.users.find(u=>u.id===userId) || { name: userId };
   showAdminToast('Full access granted to ' + user.name);
   render();
 }
 
 function revokeAccess(userId) {
-  delete adminState.unlockedUsers[userId];
-  if (window.CGFirestore) {
-    window.CGFirestore.setUnlocked(userId, false).catch(e => console.log(e));
+  const user = adminState.users.find(u=>u.id===userId);
+  if (!user) return;
+  delete adminState.unlockedUsers[user.email];
+  if (window.CGFirestore && user.email) {
+    window.CGFirestore.setUnlocked(user.email, false).catch(e => console.log(e));
   }
-  const user = adminState.users.find(u=>u.id===userId) || { name: userId };
   showAdminToast('Access revoked for ' + user.name);
   render();
+}
+
+function deleteUser(userId) {
+  const user = adminState.users.find(u=>u.id===userId);
+  if (!user) return;
+
+  if (!confirm(`Delete ${user.name} (${user.email})? This permanently erases their conversations, balance, unlock status and any pending requests. This cannot be undone.`)) {
+    return;
+  }
+
+  if (window.CGFirestore && user.email) {
+    window.CGFirestore.deleteUserAccount(user.email)
+      .then(() => {
+        adminState.users = adminState.users.filter(u=>u.id!==userId);
+        delete adminState.unlockedUsers[user.email];
+        delete adminState.userStatuses[user.email];
+        showAdminToast(`🗑 Deleted ${user.name}'s account data`);
+        render();
+      })
+      .catch(e => showAdminToast('Error deleting account: ' + e.message));
+  }
 }
 
 function saveBalance(userId) {

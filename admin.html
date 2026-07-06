@@ -760,6 +760,19 @@
   const fbApp = initializeApp(firebaseConfig);
   const db = getFirestore(fbApp);
 
+  // Wraps onSnapshot with a shared error handler so the admin gets a visible warning
+  // the moment Firestore rules/config break — rather than data silently failing to load.
+  let criticalErrorHandler = null;
+  window.CGFirestore_setCriticalErrorHandler = (fn) => { criticalErrorHandler = fn; };
+  function onSnap(ref, cb) {
+    return onSnapshot(ref, cb, (err) => {
+      console.log('Firestore listener error:', err.code, err.message);
+      if ((err.code === 'permission-denied' || err.code === 'unavailable' || err.code === 'failed-precondition') && criticalErrorHandler) {
+        criticalErrorHandler(err);
+      }
+    });
+  }
+
   window.CGFirestore = {
     db,
 
@@ -775,13 +788,13 @@
 
     listenConversation(userEmail, profileId, callback) {
       const id = userEmail + '_' + profileId;
-      return onSnapshot(doc(db, 'conversations', id), (snap) => {
+      return onSnap(doc(db, 'conversations', id), (snap) => {
         callback(snap.exists() ? snap.data() : null);
       });
     },
 
     listenAllConversations(callback) {
-      return onSnapshot(collection(db, 'conversations'), (snap) => {
+      return onSnap(collection(db, 'conversations'), (snap) => {
         const convs = {};
         snap.forEach(d => { convs[d.id] = d.data(); });
         callback(convs);
@@ -797,7 +810,7 @@
     },
 
     listenPendingUnlocks(callback) {
-      return onSnapshot(collection(db, 'pendingUnlocks'), (snap) => {
+      return onSnap(collection(db, 'pendingUnlocks'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -813,13 +826,13 @@
     },
 
     listenUnlocked(userEmail, callback) {
-      return onSnapshot(doc(db, 'unlockedUsers', userEmail), (snap) => {
+      return onSnap(doc(db, 'unlockedUsers', userEmail), (snap) => {
         callback(snap.exists() ? snap.data().unlocked : false);
       });
     },
 
     listenAllUnlocked(callback) {
-      return onSnapshot(collection(db, 'unlockedUsers'), (snap) => {
+      return onSnap(collection(db, 'unlockedUsers'), (snap) => {
         const result = {};
         snap.forEach(d => { result[d.id] = d.data().unlocked; });
         callback(result);
@@ -832,7 +845,7 @@
     },
 
     listenAllUserStatus(callback) {
-      return onSnapshot(collection(db, 'userStatus'), (snap) => {
+      return onSnap(collection(db, 'userStatus'), (snap) => {
         const result = {};
         snap.forEach(d => { result[d.id] = d.data().status; });
         callback(result);
@@ -841,7 +854,7 @@
 
     // Withdrawal requests
     listenPendingWithdrawals(callback) {
-      return onSnapshot(collection(db, 'pendingWithdrawals'), (snap) => {
+      return onSnap(collection(db, 'pendingWithdrawals'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -881,7 +894,7 @@
     },
 
     listenProfileEdits(callback) {
-      return onSnapshot(collection(db, 'profileEdits'), (snap) => {
+      return onSnap(collection(db, 'profileEdits'), (snap) => {
         const edits = {};
         snap.forEach(d => { edits[d.id] = d.data(); });
         callback(edits);
@@ -897,7 +910,7 @@
     },
 
     listenTransactions(callback) {
-      return onSnapshot(collection(db, 'transactions'), (snap) => {
+      return onSnap(collection(db, 'transactions'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -905,7 +918,7 @@
     },
 
     listenReferrals(callback) {
-      return onSnapshot(collection(db, 'referrals'), (snap) => {
+      return onSnap(collection(db, 'referrals'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -918,7 +931,7 @@
     },
 
     listenUserBalance(userEmail, callback) {
-      return onSnapshot(doc(db, 'userBalances', userEmail), (snap) => {
+      return onSnap(doc(db, 'userBalances', userEmail), (snap) => {
         callback(snap.exists() ? snap.data().balance : 0);
       });
     }
@@ -968,6 +981,7 @@ let adminState = {
   toast: null,
   search: '',
   editUser: null,  // user being edited in modal
+  firestoreError: null, // set when Firestore listeners start failing (likely a security rules problem)
 };
 
 const ADMIN_CREDS = { user: 'admin', pass: 'REMOVED' };
@@ -1071,6 +1085,19 @@ function renderAdmin() {
     </aside>
     
     <main class="admin-main">
+      ${adminState.firestoreError ? `
+        <div style="background:rgba(220,38,38,0.1);border:1px solid rgba(220,38,38,0.3);border-radius:12px;padding:14px 16px;margin-bottom:20px;display:flex;align-items:flex-start;gap:12px;">
+          <div style="font-size:20px;">⚠️</div>
+          <div style="flex:1;">
+            <div style="font-weight:600;font-size:13px;color:#f87171;">Firestore connection issue detected</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:3px;">
+              Some data may not be loading or saving. This usually means your Firestore security rules are blocking reads/writes, or the project is unreachable. Check the Firebase Console → Firestore → Rules.
+              ${adminState.firestoreError !== 'Unknown error' ? `<br><span style="font-family:monospace;font-size:11px;opacity:0.8;">${adminState.firestoreError}</span>` : ''}
+            </div>
+          </div>
+          <button onclick="dismissFirestoreError()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;">✕</button>
+        </div>
+      ` : ''}
       ${adminState.page==='overview' ? renderOverview(totalRevenue, activeUsers, totalConvs) : ''}
       ${adminState.page==='messages' ? renderMessages() : ''}
       ${adminState.page==='users' ? renderUsers() : ''}
@@ -1413,7 +1440,7 @@ function renderUsers() {
             <tr>
               <td style="font-weight:600;">${w.userName || w.userEmail}</td>
               <td style="font-size:12px;color:var(--muted);">+254${w.phone}</td>
-              <td style="font-weight:700;color:var(--accent2);">$${Number(w.amount).toFixed(2)}</td>
+              <td style="font-weight:700;color:var(--accent2);">KSh ${Number(w.amount).toFixed(2)}</td>
               <td style="font-weight:700;color:var(--gold);">KSh 50</td>
               <td style="font-size:12px;color:var(--muted);">${formatAdminTime(w.createdAt)}</td>
               <td>
@@ -1437,7 +1464,7 @@ function renderUsers() {
             <th>Phone</th>
             <th>Status</th>
             <th>Messages</th>
-            <th>Balance (USD)</th>
+            <th>Balance (KSh)</th>
             <th>Access</th>
             <th>Last Active</th>
             <th>Actions</th>
@@ -1462,7 +1489,7 @@ function renderUsers() {
             <td><span class="status-badge ${u.status}">${u.status}</span></td>
             <td><span style="font-weight:600;">${u.msgCount}</span></td>
             <td>
-              <span style="font-weight:700;color:var(--success);">$${u.balance.toFixed(2)}</span>
+              <span style="font-weight:700;color:var(--success);">KSh ${u.balance.toFixed(2)}</span>
               <button class="action-btn success" onclick="showEditBalance(${u.id})" style="margin-left:6px;">Edit</button>
             </td>
             <td>
@@ -1753,7 +1780,7 @@ function renderModal() {
           <input type="text" class="form-input" id="modal-balance-email" value="${user.email}" placeholder="user@email.com">
         </div>
         <div class="input-group">
-          <label class="input-label">New Balance (USD)</label>
+          <label class="input-label">New Balance (KSh)</label>
           <input type="number" class="form-input" id="modal-balance" value="${user.balance}" step="0.01" min="0">
         </div>
         <div style="font-size:12px;color:var(--muted);margin-top:4px;">Make sure the email matches exactly what the user signed up with.</div>
@@ -2014,7 +2041,7 @@ function approveWithdrawal(index) {
       window.CGFirestore.removePendingWithdrawal(w._id).catch(e => console.log(e));
     }
     adminState.pendingWithdrawals.splice(index, 1);
-    showAdminToast(`✅ Approved $${Number(w.amount).toFixed(2)} withdrawal for ${w.userName || w.userEmail}. Remember to send the M-Pesa payout manually.`);
+    showAdminToast(`✅ Approved KSh ${Number(w.amount).toFixed(2)} withdrawal for ${w.userName || w.userEmail}. Remember to send the M-Pesa payout manually.`);
     render();
   };
 
@@ -2243,8 +2270,22 @@ function resetProfileEdit(profileId) {
 // ============================================================
 let adminUnsubscribers = [];
 
+function flagFirestoreError(err) {
+  if (adminState.firestoreError) return; // already flagged, don't spam
+  adminState.firestoreError = (err && err.message) ? err.message : 'Unknown error';
+  render();
+}
+
+function dismissFirestoreError() {
+  adminState.firestoreError = null;
+  render();
+}
+
 function setupAdminFirestoreListeners() {
   if (!window.CGFirestore) return;
+  if (window.CGFirestore_setCriticalErrorHandler) {
+    window.CGFirestore_setCriticalErrorHandler(flagFirestoreError);
+  }
   adminUnsubscribers.forEach(u => u());
   adminUnsubscribers = [];
 

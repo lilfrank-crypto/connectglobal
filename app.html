@@ -1087,7 +1087,7 @@
   import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
   import {
     getFirestore, collection, doc, setDoc, getDoc, getDocs,
-    onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc
+    onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc, increment
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
   import {
     getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -1108,6 +1108,21 @@
   const db = getFirestore(fbApp);
   const auth = getAuth(fbApp);
   const googleProvider = new GoogleAuthProvider();
+
+  // Wraps onSnapshot with a shared error handler. If Firestore rules are misconfigured
+  // (or the project is otherwise unreachable), every listener starts failing with the same
+  // handful of error codes — catching that here lets the app show a calm "we'll be right
+  // back" screen instead of silently hanging or showing broken/empty data.
+  let criticalErrorHandler = null;
+  window.CGFirestore_setCriticalErrorHandler = (fn) => { criticalErrorHandler = fn; };
+  function onSnap(ref, cb) {
+    return onSnapshot(ref, cb, (err) => {
+      console.log('Firestore listener error:', err.code, err.message);
+      if ((err.code === 'permission-denied' || err.code === 'unavailable' || err.code === 'failed-precondition') && criticalErrorHandler) {
+        criticalErrorHandler(err);
+      }
+    });
+  }
 
   // ============================================================
   // Firebase Authentication API
@@ -1185,14 +1200,14 @@
     // Listen to a single conversation in real-time
     listenConversation(userEmail, profileId, callback) {
       const id = userEmail + '_' + profileId;
-      return onSnapshot(doc(db, 'conversations', id), (snap) => {
+      return onSnap(doc(db, 'conversations', id), (snap) => {
         callback(snap.exists() ? snap.data() : null);
       });
     },
 
     // Listen to ALL conversations (for admin)
     listenAllConversations(callback) {
-      return onSnapshot(collection(db, 'conversations'), (snap) => {
+      return onSnap(collection(db, 'conversations'), (snap) => {
         const convs = {};
         snap.forEach(d => { convs[d.id] = d.data(); });
         callback(convs);
@@ -1202,7 +1217,7 @@
     // Listen to ALL conversations belonging to one user (for app.html Messages tab)
     listenUserConversations(userEmail, callback) {
       const q = query(collection(db, 'conversations'), where('userEmail', '==', userEmail));
-      return onSnapshot(q, (snap) => {
+      return onSnap(q, (snap) => {
         const convs = {};
         snap.forEach(d => { convs[d.data().profileId] = d.data(); });
         callback(convs);
@@ -1219,7 +1234,7 @@
     },
 
     listenPendingUnlocks(callback) {
-      return onSnapshot(collection(db, 'pendingUnlocks'), (snap) => {
+      return onSnap(collection(db, 'pendingUnlocks'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -1236,13 +1251,13 @@
     },
 
     listenUnlocked(userEmail, callback) {
-      return onSnapshot(doc(db, 'unlockedUsers', userEmail), (snap) => {
+      return onSnap(doc(db, 'unlockedUsers', userEmail), (snap) => {
         callback(snap.exists() ? snap.data().unlocked : false);
       });
     },
 
     listenAllUnlocked(callback) {
-      return onSnapshot(collection(db, 'unlockedUsers'), (snap) => {
+      return onSnap(collection(db, 'unlockedUsers'), (snap) => {
         const result = {};
         snap.forEach(d => { result[d.id] = d.data().unlocked; });
         callback(result);
@@ -1251,7 +1266,7 @@
 
     // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
     listenUserStatus(userEmail, callback) {
-      return onSnapshot(doc(db, 'userStatus', userEmail), (snap) => {
+      return onSnap(doc(db, 'userStatus', userEmail), (snap) => {
         callback(snap.exists() ? snap.data().status : 'active');
       });
     },
@@ -1270,7 +1285,7 @@
     // Live-watch this user's own pending withdrawal (there should only ever be one at a time)
     listenMyPendingWithdrawal(userEmail, callback) {
       const q = query(collection(db, 'pendingWithdrawals'), where('userEmail', '==', userEmail));
-      return onSnapshot(q, (snap) => {
+      return onSnap(q, (snap) => {
         let found = null;
         snap.forEach(d => { found = { _id: d.id, ...d.data() }; });
         callback(found);
@@ -1287,7 +1302,7 @@
     },
 
     listenProfileEdits(callback) {
-      return onSnapshot(collection(db, 'profileEdits'), (snap) => {
+      return onSnap(collection(db, 'profileEdits'), (snap) => {
         const edits = {};
         snap.forEach(d => { edits[d.id] = d.data(); });
         callback(edits);
@@ -1312,24 +1327,51 @@
     },
 
     listenTransactions(callback) {
-      return onSnapshot(collection(db, 'transactions'), (snap) => {
+      return onSnap(collection(db, 'transactions'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
       });
     },
 
-    // Referral tracking: referrals/{newUserEmail} -> { referrerCode, newUserEmail, createdAt }
+    // Map a user's referral code to their email so it can be looked up when someone else uses their link
+    async registerReferralCode(code, email) {
+      if (!code || !email) return;
+      await setDoc(doc(db, 'referralCodes', code), { email }, { merge: true });
+    },
+
+    // Referral tracking + reward: referrals/{newUserEmail} -> { referrerCode, referrerEmail, newUserEmail, bonusCredited, createdAt }
+    // Credits KSh 10 to both the referrer and the new user, exactly once per new signup.
     async recordReferral(referrerCode, newUserEmail) {
-      await setDoc(doc(db, 'referrals', newUserEmail), {
+      const refDocRef = doc(db, 'referrals', newUserEmail);
+      const existing = await getDoc(refDocRef);
+      if (existing.exists()) return; // already processed — never double-credit
+
+      const codeSnap = await getDoc(doc(db, 'referralCodes', referrerCode));
+      const referrerEmail = codeSnap.exists() ? codeSnap.data().email : null;
+
+      let bonusCredited = false;
+      if (referrerEmail && referrerEmail !== newUserEmail) {
+        await Promise.all([
+          setDoc(doc(db, 'userBalances', referrerEmail), { balance: increment(10), updatedAt: serverTimestamp() }, { merge: true }),
+          setDoc(doc(db, 'userBalances', newUserEmail), { balance: increment(10), updatedAt: serverTimestamp() }, { merge: true })
+        ]);
+        bonusCredited = true;
+      }
+
+      await setDoc(refDocRef, {
         referrerCode,
+        referrerEmail: referrerEmail || null,
         newUserEmail,
+        bonusCredited,
         createdAt: serverTimestamp()
       });
+
+      return bonusCredited;
     },
 
     listenReferrals(callback) {
-      return onSnapshot(collection(db, 'referrals'), (snap) => {
+      return onSnap(collection(db, 'referrals'), (snap) => {
         const items = [];
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
@@ -1342,7 +1384,7 @@
     },
 
     listenUserBalance(userEmail, callback) {
-      return onSnapshot(doc(db, 'userBalances', userEmail), (snap) => {
+      return onSnap(doc(db, 'userBalances', userEmail), (snap) => {
         callback(snap.exists() ? snap.data().balance : 0);
       });
     }
@@ -1467,6 +1509,7 @@ let state = {
   authLoading: false,
   authError: null,
   sessionChecking: true, // true until Firebase confirms whether user is logged in
+  maintenanceMode: false, // true if Firestore is unreachable/misconfigured — shows a friendly holding screen
   currentUser: null,
   selectedProfile: null,
   activeChat: null,
@@ -1527,7 +1570,9 @@ function shuffleWithSeed(arr, seed) {
 function render() {
   const app = document.getElementById('app');
   
-  if (state.sessionChecking) {
+  if (state.maintenanceMode) {
+    app.innerHTML = renderMaintenance();
+  } else if (state.sessionChecking) {
     app.innerHTML = renderSessionLoading();
   } else if (state.view === 'auth') {
     app.innerHTML = renderAuth();
@@ -1549,6 +1594,26 @@ function render() {
   // Scroll chat to bottom
   const msgs = document.getElementById('chat-messages');
   if (msgs) msgs.scrollTop = msgs.scrollHeight;
+}
+
+function renderMaintenance() {
+  return `
+  <div class="auth-screen">
+    <div class="auth-card" style="text-align:center;">
+      <div style="font-size:48px;margin-bottom:12px;">✨</div>
+      <div class="logo" style="margin-bottom:8px;">ConnectGlobal</div>
+      <div class="auth-subtitle" style="margin-bottom:8px;">We're making a few improvements behind the scenes.</div>
+      <div style="font-size:13px;color:var(--muted);">Please check back in a little while — thanks for your patience!</div>
+    </div>
+  </div>
+  `;
+}
+
+function enterMaintenanceMode() {
+  if (state.maintenanceMode) return; // already showing it, avoid repeated re-renders
+  state.maintenanceMode = true;
+  state.sessionChecking = false;
+  render();
 }
 
 function renderSessionLoading() {
@@ -1791,11 +1856,11 @@ function renderWithdrawModal() {
     <div class="paywall-modal" onclick="event.stopPropagation()">
       <div class="paywall-icon">💸</div>
       <div class="paywall-title">Withdraw Funds</div>
-      <div class="paywall-text">Your balance: <strong>$${balance.toFixed(2)}</strong>. A KSh 50 processing fee applies to every withdrawal request, charged via M-Pesa before your request is sent for approval.</div>
+      <div class="paywall-text">Your balance: <strong>KSh ${balance.toFixed(2)}</strong>. A KSh 50 processing fee applies to every withdrawal request, charged via M-Pesa before your request is sent for approval.</div>
 
       ${!state.withdrawStkSent ? `
         <div class="form-group" style="text-align:left;margin-bottom:12px;">
-          <label class="form-label">Amount to withdraw (USD)</label>
+          <label class="form-label">Amount to withdraw (KSh)</label>
           <input type="number" class="form-input" id="withdraw-amount" placeholder="0.00" min="0.01" max="${balance}" step="0.01">
         </div>
         <p style="font-size:13px;color:var(--muted);margin-bottom:8px;text-align:left;">Enter your Safaricom M-Pesa number (to pay the KSh 50 fee):</p>
@@ -1825,7 +1890,7 @@ function renderPendingWithdrawalBanner() {
   if (!w) return '';
   return `
   <div style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);border-radius:16px;padding:16px;margin-bottom:20px;font-size:13px;color:rgba(226,226,240,0.85);">
-    ⏳ Withdrawal of <strong>$${Number(w.amount).toFixed(2)}</strong> is pending admin review. You can't request another withdrawal until this one is processed.
+    ⏳ Withdrawal of <strong>KSh ${Number(w.amount).toFixed(2)}</strong> is pending admin review. You can't request another withdrawal until this one is processed.
   </div>
   `;
 }
@@ -2058,7 +2123,7 @@ function renderDashboard() {
     
     <div class="balance-card">
       <div class="balance-label">💵 Account Balance</div>
-      <div class="balance-amount">$${state.balanceUSD.toFixed(2)}</div>
+      <div class="balance-amount">KSh ${state.balanceUSD.toFixed(2)}</div>
       <div class="balance-sub">✓ Account Active</div>
       <button class="btn-primary" onclick="openWithdraw()" style="margin-top:14px;width:100%;">💸 Withdraw</button>
     </div>
@@ -2149,7 +2214,7 @@ function renderProfilePage() {
       <div class="form-section-title">Account Stats</div>
       <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
         <div style="background:var(--bg);border-radius:12px;padding:16px;text-align:center;">
-          <div style="font-size:24px;font-weight:700;color:var(--accent2);">$${state.balanceUSD.toFixed(2)}</div>
+          <div style="font-size:24px;font-weight:700;color:var(--accent2);">KSh ${state.balanceUSD.toFixed(2)}</div>
           <div style="font-size:12px;color:var(--muted);">Balance</div>
         </div>
         <div style="background:var(--bg);border-radius:12px;padding:16px;text-align:center;">
@@ -2245,7 +2310,14 @@ function recordReferralIfPresent() {
     const params = new URLSearchParams(window.location.search);
     const refCode = params.get('ref');
     if (!refCode || !window.CGFirestore) return;
-    window.CGFirestore.recordReferral(refCode, state.currentUser.email).catch(e => console.log(e));
+    window.CGFirestore.recordReferral(refCode, state.currentUser.email)
+      .then(bonusCredited => {
+        if (bonusCredited) {
+          showToast('🎉 You earned a KSh 10 referral bonus!');
+          render();
+        }
+      })
+      .catch(e => console.log(e));
   } catch(e) { console.log('Referral record error:', e); }
 }
 
@@ -2457,6 +2529,11 @@ function setupFirestoreListeners() {
   firestoreUnsubscribers = [];
 
   const email = state.currentUser.email;
+
+  // Make sure this user's referral code is resolvable before anyone can use their link
+  try {
+    window.CGFirestore.registerReferralCode(getReferralCode(), email).catch(e => console.log('Referral code registration error:', e));
+  } catch(e) { console.log(e); }
 
   // Load ALL of this user's conversations upfront (fixes Messages tab being empty after re-login)
   const unsubAllConvs = window.CGFirestore.listenUserConversations(email, (convs) => {
@@ -2700,12 +2777,21 @@ render();
 // reflects admin changes immediately, and restore session if already logged in
 if (window.addEventListener) {
   window.addEventListener('cgFirebaseReady', () => {
+    if (window.CGFirestore_setCriticalErrorHandler) {
+      window.CGFirestore_setCriticalErrorHandler(enterMaintenanceMode);
+    }
+
     if (window.CGFirestore) {
       // Fetch once immediately so first render after auth check is correct
       window.CGFirestore.getProfileEditsOnce().then(edits => {
         profileEditsCache = edits;
         render();
-      }).catch(e => console.log('Profile edits fetch error:', e));
+      }).catch(e => {
+        console.log('Profile edits fetch error:', e);
+        if (e && (e.code === 'permission-denied' || e.code === 'unavailable' || e.code === 'failed-precondition')) {
+          enterMaintenanceMode();
+        }
+      });
 
       // Then keep listening for live changes
       window.CGFirestore.listenProfileEdits((edits) => {

@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="no-referrer">
 <title>ConnectGlobal — Meet People From Around the World</title>
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9748157820467704"
+     crossorigin="anonymous"></script>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap');
 
@@ -1077,8 +1079,6 @@
   .bottom-nav { display: none; }
   .chat-back-btn { display: none; }
 </style>
-<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9748157820467704"
-     crossorigin="anonymous"></script>
 </head>
 <body>
 
@@ -1585,18 +1585,7 @@ function render() {
   }
   
   bindEvents();
-
-  // Activate any newly-rendered AdSense slots. Each <ins class="adsbygoogle">
-  // needs exactly one push() call after it's in the DOM, so we only target
-  // ones that haven't been filled yet (no data-ad-status attribute).
-  try {
-    document.querySelectorAll('ins.adsbygoogle:not([data-ad-status])').forEach(() => {
-      (window.adsbygoogle = window.adsbygoogle || []).push({});
-    });
-  } catch (e) {
-    console.log('AdSense push skipped:', e.message);
-  }
-
+  
   if (state.toast) {
     setTimeout(() => {
       state.toast = null;
@@ -1796,25 +1785,8 @@ function renderHome() {
     </div>
     
     <div class="profiles-grid">
-      ${shuffled.map((p, i) => (i > 0 && i % 6 === 0 ? renderAdSlot(`home-${i}`) : '') + renderProfileCard(p)).join('')}
+      ${shuffled.map(p => renderProfileCard(p)).join('')}
     </div>
-  </div>
-  `;
-}
-
-// In-feed native ad slot. Replace 'YOUR_AD_SLOT_ID' with the actual ad unit
-// slot ID from your AdSense account (Ads > By ad unit > create a "Display" or
-// "In-feed" unit). Each slot on the page should ideally use a distinct ad unit.
-function renderAdSlot(key) {
-  return `
-  <div class="profile-card" style="display:flex;align-items:center;justify-content:center;min-height:220px;background:var(--surface2);">
-    <ins class="adsbygoogle"
-         style="display:block;width:100%;"
-         data-ad-client="ca-pub-9748157820467704"
-         data-ad-slot="YOUR_AD_SLOT_ID"
-         data-ad-format="auto"
-         data-full-width-responsive="true"
-         data-ad-key="${key}"></ins>
   </div>
   `;
 }

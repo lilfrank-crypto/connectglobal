@@ -1,0 +1,16 @@
+{
+  "name": "ConnectGlobal — Meet People From Around the World",
+  "short_name": "ConnectGlobal",
+  "description": "Chat with amazing people from around the world.",
+  "start_url": "/app.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#2e0b4f",
+  "theme_color": "#2e0b4f",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

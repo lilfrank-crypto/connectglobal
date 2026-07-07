@@ -5,6 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="no-referrer">
 <title>ConnectGlobal — Meet People From Around the World</title>
+
+<!-- PWA -->
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#2e0b4f">
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ConnectGlobal">
+<meta name="mobile-web-app-capable" content="yes">
+
 <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9748157820467704"
      crossorigin="anonymous"></script>
 <style>
@@ -191,13 +202,10 @@
   }
 
   .sidebar-logo {
-    font-family: 'Space Grotesk', sans-serif;
-    font-size: 18px;
-    font-weight: 800;
-    background: linear-gradient(135deg, #a855f7, #7c3aed);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    object-fit: cover;
     margin-bottom: 32px;
   }
 
@@ -1380,6 +1388,16 @@
       });
     },
 
+    // Live stats for a single user's own referrals: how many successful referrals + KSh earned from them
+    listenMyReferralStats(userEmail, callback) {
+      const q = query(collection(db, 'referrals'), where('referrerEmail', '==', userEmail));
+      return onSnap(q, (snap) => {
+        let count = 0;
+        snap.forEach(d => { if (d.data().bonusCredited) count++; });
+        callback({ count, totalEarned: count * 10 });
+      });
+    },
+
     // User balances — set by admin, read by user
     async setUserBalance(userEmail, balance) {
       await setDoc(doc(db, 'userBalances', userEmail), { balance, updatedAt: serverTimestamp() });
@@ -1512,6 +1530,8 @@ let state = {
   authError: null,
   sessionChecking: true, // true until Firebase confirms whether user is logged in
   maintenanceMode: false, // true if Firestore is unreachable/misconfigured — shows a friendly holding screen
+  showInstallBanner: false,
+  installBannerType: null, // 'android' | 'ios'
   currentUser: null,
   selectedProfile: null,
   activeChat: null,
@@ -1522,6 +1542,7 @@ let state = {
   filter: 'All',
   shuffleSeed: Math.floor(Math.random() * 1000000),
   suspended: false,    // true if admin has locked/suspended this account
+  referralStats: { count: 0, totalEarned: 0 },
   paywall: null,       // profileId pending unlock
   paywallPhone: '',
   stkSent: false,
@@ -1602,7 +1623,7 @@ function renderMaintenance() {
   return `
   <div class="auth-screen">
     <div class="auth-card" style="text-align:center;">
-      <div style="font-size:48px;margin-bottom:12px;">✨</div>
+      <img src="/icon-192.png" alt="ConnectGlobal" style="width:56px;height:56px;border-radius:14px;margin-bottom:12px;">
       <div class="logo" style="margin-bottom:8px;">ConnectGlobal</div>
       <div class="auth-subtitle" style="margin-bottom:8px;">We're making a few improvements behind the scenes.</div>
       <div style="font-size:13px;color:var(--muted);">Please check back in a little while — thanks for your patience!</div>
@@ -1622,6 +1643,7 @@ function renderSessionLoading() {
   return `
   <div class="auth-screen">
     <div style="text-align:center;">
+      <img src="/icon-192.png" alt="ConnectGlobal" style="width:56px;height:56px;border-radius:14px;margin-bottom:12px;">
       <div class="logo" style="margin-bottom:16px;">ConnectGlobal</div>
       <div style="width:32px;height:32px;border:3px solid var(--border);border-top-color:var(--accent2);border-radius:50%;margin:0 auto;animation:spin 0.8s linear infinite;"></div>
     </div>
@@ -1647,6 +1669,7 @@ function renderAuth() {
   return `
   <div class="auth-screen">
     <div class="auth-card">
+      <img src="/icon-192.png" alt="ConnectGlobal" style="width:56px;height:56px;border-radius:14px;margin-bottom:12px;">
       <div class="logo">ConnectGlobal</div>
       <div class="auth-subtitle">Meet incredible people from every corner of the world</div>
       
@@ -1711,7 +1734,7 @@ function renderApp() {
   return `
   <div class="app-layout">
     <nav class="sidebar">
-      <div class="sidebar-logo">CG</div>
+      <img class="sidebar-logo" src="/icon-192.png" alt="ConnectGlobal">
       
       <button class="nav-item ${state.view==='home'?'active':''}" onclick="goTo('home')" title="Discover">🌍</button>
       <button class="nav-item ${state.view==='chat'?'active':''}" onclick="goTo('chat')" title="Messages">
@@ -1719,6 +1742,7 @@ function renderApp() {
         ${unreadTotal>0?`<span class="nav-badge">${unreadTotal}</span>`:''}
       </button>
       <button class="nav-item ${state.view==='dashboard'?'active':''}" onclick="goTo('dashboard')" title="Dashboard">📊</button>
+      <button class="nav-item ${state.view==='refer'?'active':''}" onclick="goTo('refer')" title="Refer & Earn">🎁</button>
       
       <div class="sidebar-bottom">
         <button class="nav-item ${state.view==='profile'?'active':''}" onclick="goTo('profile')" title="My Profile">👤</button>
@@ -1738,6 +1762,9 @@ function renderApp() {
       <button class="bottom-nav-item ${state.view==='dashboard'?'active':''}" onclick="goTo('dashboard')">
         <span class="icon">📊</span>Dashboard
       </button>
+      <button class="bottom-nav-item ${state.view==='refer'?'active':''}" onclick="goTo('refer')">
+        <span class="icon">🎁</span>Refer
+      </button>
       <button class="bottom-nav-item ${state.view==='profile'?'active':''}" onclick="goTo('profile')">
         <span class="icon">👤</span>Profile
       </button>
@@ -1747,6 +1774,7 @@ function renderApp() {
       ${state.view==='home' ? renderHome() : ''}
       ${state.view==='chat' ? renderChat() : ''}
       ${state.view==='dashboard' ? renderDashboard() : ''}
+      ${state.view==='refer' ? renderReferPage() : ''}
       ${state.view==='profile' ? renderProfilePage() : ''}
     </main>
     
@@ -2122,6 +2150,8 @@ function renderDashboard() {
   return `
   <div class="dashboard-page">
     <div class="page-title" style="margin-bottom:24px;">Dashboard</div>
+
+    ${renderInstallBanner()}
     
     <div class="balance-card">
       <div class="balance-label">💵 Account Balance</div>
@@ -2131,6 +2161,15 @@ function renderDashboard() {
     </div>
 
     ${renderPendingWithdrawalBanner()}
+
+    <div style="background:linear-gradient(135deg,rgba(109,40,217,0.15),rgba(236,72,153,0.1));border:1px solid rgba(109,40,217,0.3);border-radius:16px;padding:18px;margin-bottom:20px;cursor:pointer;display:flex;align-items:center;gap:14px;" onclick="goTo('refer')">
+      <div style="font-size:32px;">🎁</div>
+      <div style="flex:1;">
+        <div style="font-weight:700;font-size:14px;">Invite a friend, earn KSh 10</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;">You both get KSh 10 the moment they sign up with your link</div>
+      </div>
+      <div style="font-size:20px;color:var(--accent2);">→</div>
+    </div>
     
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:24px;" class="stats-grid-mobile">
       <div class="stat-box" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;text-align:center;">
@@ -2226,11 +2265,45 @@ function renderProfilePage() {
       </div>
     </div>
 
-    <div class="form-section">
-      <div class="form-section-title">🎁 Refer Friends</div>
-      <div style="font-size:13px;color:var(--muted);margin-bottom:14px;line-height:1.6;">
-        Share your referral link — when friends join using it, you both get rewarded!
+    <div class="form-section" style="cursor:pointer;" onclick="goTo('refer')">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <div>
+          <div class="form-section-title" style="margin-bottom:4px;">🎁 Refer & Earn</div>
+          <div style="font-size:13px;color:var(--muted);">Invite friends — you both get KSh 10 when they join</div>
+        </div>
+        <div style="font-size:20px;color:var(--accent2);">→</div>
       </div>
+    </div>
+  </div>
+  `;
+}
+
+function renderReferPage() {
+  const stats = state.referralStats || { count: 0, totalEarned: 0 };
+  return `
+  <div class="profile-page">
+    <div class="page-title" style="margin-bottom:24px;">🎁 Refer & Earn</div>
+
+    <div class="form-section" style="background:linear-gradient(135deg,rgba(109,40,217,0.12),rgba(236,72,153,0.08));border:1px solid rgba(109,40,217,0.25);">
+      <div style="font-size:15px;font-weight:700;margin-bottom:6px;">Invite friends, you both earn KSh 10</div>
+      <div style="font-size:13px;color:rgba(226,226,240,0.75);line-height:1.6;">
+        Share your personal link below. The moment a friend signs up using it, you instantly get <strong>KSh 10</strong> added to your balance — and so do they. No limit on how many friends you can invite.
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0;">
+      <div style="background:var(--bg);border-radius:12px;padding:16px;text-align:center;">
+        <div style="font-size:26px;font-weight:700;color:var(--accent2);">${stats.count}</div>
+        <div style="font-size:12px;color:var(--muted);">Friends Referred</div>
+      </div>
+      <div style="background:var(--bg);border-radius:12px;padding:16px;text-align:center;">
+        <div style="font-size:26px;font-weight:700;color:var(--accent2);">KSh ${stats.totalEarned}</div>
+        <div style="font-size:12px;color:var(--muted);">Earned from Referrals</div>
+      </div>
+    </div>
+
+    <div class="form-section">
+      <div class="form-section-title">Your Referral Link</div>
       <div style="display:flex;gap:8px;margin-bottom:14px;">
         <input type="text" class="form-input" id="referral-link" value="${getReferralLink()}" readonly style="font-size:12px;">
         <button class="btn-save" onclick="copyReferralLink()" style="white-space:nowrap;flex-shrink:0;">Copy</button>
@@ -2591,6 +2664,13 @@ function setupFirestoreListeners() {
   });
   firestoreUnsubscribers.push(unsubWithdraw);
 
+  // Listen for referral stats
+  const unsubReferrals = window.CGFirestore.listenMyReferralStats(email, (stats) => {
+    state.referralStats = stats;
+    render();
+  });
+  firestoreUnsubscribers.push(unsubReferrals);
+
   // Listen for profile edits (global, applies to all users)
   const unsubEdits = window.CGFirestore.listenProfileEdits((edits) => {
     profileEditsCache = edits;
@@ -2738,14 +2818,14 @@ function copyReferralLink() {
 function shareReferralWhatsApp() {
   const link = getReferralLink();
   const text = encodeURIComponent(
-    `Hey! Join me on ConnectGlobal — earn money chatting with amazing people from around the world 💰🌍 Sign up using my link and we both get rewarded: ${link}`
+    `Hey! Join me on ConnectGlobal 🌍 Sign up using my link and we BOTH instantly get KSh 10: ${link}`
   );
   window.open(`https://wa.me/?text=${text}`, '_blank');
 }
 
 function shareReferralGeneric() {
   const link = getReferralLink();
-  const text = `Hey! Join ConnectGlobal — earn money chatting with amazing people from around the world 💰🌍`;
+  const text = `Hey! Join me on ConnectGlobal 🌍 Sign up using my link and we BOTH instantly get KSh 10.`;
   if (navigator.share) {
     navigator.share({ title: 'ConnectGlobal', text, url: link }).catch(()=>{});
   } else {
@@ -2768,6 +2848,96 @@ function formatTime(date) {
 // ============================================================
 function bindEvents() {
   // Nothing special needed - all onclick attributes handle events
+}
+
+// ============================================================
+// PWA: install prompt + service worker
+// ============================================================
+let deferredInstallPrompt = null;
+
+function isIOSDevice() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+}
+
+function isStandalonePWA() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+function installBannerDismissed() {
+  try { return localStorage.getItem('cg_install_dismissed') === '1'; } catch(e) { return false; }
+}
+
+function dismissInstallBanner() {
+  state.showInstallBanner = false;
+  try { localStorage.setItem('cg_install_dismissed', '1'); } catch(e) {}
+  render();
+}
+
+function installPWA() {
+  if (state.installBannerType === 'ios') {
+    // iOS can't be triggered programmatically — the banner already shows instructions
+    return;
+  }
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  deferredInstallPrompt.userChoice.finally(() => {
+    deferredInstallPrompt = null;
+    state.showInstallBanner = false;
+    render();
+  });
+}
+
+function renderInstallBanner() {
+  if (!state.showInstallBanner) return '';
+  if (state.installBannerType === 'ios') {
+    return `
+    <div style="background:linear-gradient(135deg,rgba(109,40,217,0.15),rgba(236,72,153,0.1));border:1px solid rgba(109,40,217,0.3);border-radius:16px;padding:16px;margin-bottom:20px;display:flex;align-items:center;gap:12px;">
+      <img src="/icon-192.png" alt="" style="width:40px;height:40px;border-radius:10px;flex-shrink:0;">
+      <div style="flex:1;font-size:13px;">
+        <strong>Add ConnectGlobal to your Home Screen:</strong> tap <strong>Share</strong> <span style="opacity:0.7;">(the square with an arrow)</span> then <strong>"Add to Home Screen"</strong>.
+      </div>
+      <button onclick="dismissInstallBanner()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;flex-shrink:0;">✕</button>
+    </div>
+    `;
+  }
+  return `
+  <div style="background:linear-gradient(135deg,rgba(109,40,217,0.15),rgba(236,72,153,0.1));border:1px solid rgba(109,40,217,0.3);border-radius:16px;padding:16px;margin-bottom:20px;display:flex;align-items:center;gap:12px;">
+    <img src="/icon-192.png" alt="" style="width:40px;height:40px;border-radius:10px;flex-shrink:0;">
+    <div style="flex:1;">
+      <div style="font-weight:700;font-size:14px;">Install ConnectGlobal</div>
+      <div style="font-size:12px;color:var(--muted);">Add it to your home screen for quick, app-like access</div>
+    </div>
+    <button class="btn-primary" onclick="installPWA()" style="flex-shrink:0;padding:8px 16px;font-size:13px;">Install</button>
+    <button onclick="dismissInstallBanner()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;flex-shrink:0;">✕</button>
+  </div>
+  `;
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (!installBannerDismissed()) {
+    state.showInstallBanner = true;
+    state.installBannerType = 'android';
+    render();
+  }
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  state.showInstallBanner = false;
+  render();
+});
+
+if (isIOSDevice() && !isStandalonePWA() && !installBannerDismissed()) {
+  state.showInstallBanner = true;
+  state.installBannerType = 'ios';
+}
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(e => console.log('Service worker registration failed:', e));
+  });
 }
 
 // ============================================================

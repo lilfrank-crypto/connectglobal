@@ -747,6 +747,7 @@
     getFirestore, collection, doc, setDoc, getDoc, getDocs,
     onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+  import { getAuth, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 
   const firebaseConfig = {
     apiKey: "AIzaSyCRpHTVqVPC_rX54auYGcIk3xy4yMOVQ2o",
@@ -759,6 +760,8 @@
 
   const fbApp = initializeApp(firebaseConfig);
   const db = getFirestore(fbApp);
+  const auth = getAuth(fbApp);
+  window.CGAdminAuth = auth;
 
   // Wraps onSnapshot with a shared error handler so the admin gets a visible warning
   // the moment Firestore rules/config break — rather than data silently failing to load.
@@ -801,47 +804,12 @@
       });
     },
 
-    async addPendingUnlock(data) {
-      const id = data.userId + '_' + Date.now();
-      await setDoc(doc(db, 'pendingUnlocks', id), {
-        ...data,
-        createdAt: serverTimestamp()
-      });
-    },
-
-    listenPendingUnlocks(callback) {
-      return onSnap(collection(db, 'pendingUnlocks'), (snap) => {
-        const items = [];
-        snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
-        callback(items);
-      });
-    },
-
-    async removePendingUnlock(docId) {
-      await deleteDoc(doc(db, 'pendingUnlocks', docId));
-    },
-
-    async setUnlocked(userEmail, value) {
-      await setDoc(doc(db, 'unlockedUsers', userEmail), { unlocked: value });
-    },
-
-    listenUnlocked(userEmail, callback) {
-      return onSnap(doc(db, 'unlockedUsers', userEmail), (snap) => {
-        callback(snap.exists() ? snap.data().unlocked : false);
-      });
-    },
-
     listenAllUnlocked(callback) {
       return onSnap(collection(db, 'unlockedUsers'), (snap) => {
         const result = {};
         snap.forEach(d => { result[d.id] = d.data().unlocked; });
         callback(result);
       });
-    },
-
-    // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
-    async setUserStatus(userEmail, status) {
-      await setDoc(doc(db, 'userStatus', userEmail), { status });
     },
 
     listenAllUserStatus(callback) {
@@ -923,11 +891,6 @@
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
       });
-    },
-
-    // User balances: userBalances/{userEmail} -> { balance: 0.00 }
-    async setUserBalance(userEmail, balance) {
-      await setDoc(doc(db, 'userBalances', userEmail), { balance, updatedAt: serverTimestamp() });
     },
 
     listenUserBalance(userEmail, callback) {
@@ -1404,31 +1367,6 @@ function renderUsers() {
         oninput="adminState.search=this.value;render()">
     </div>
 
-    ${adminState.pendingUnlocks.length > 0 ? `
-    <div style="margin-bottom:20px;">
-      <div style="font-weight:600;font-size:14px;margin-bottom:10px;color:#fbbf24;">🔔 Pending Payment Confirmations (${adminState.pendingUnlocks.length})</div>
-      <div class="table-card">
-        <table>
-          <thead><tr><th>User</th><th>Phone</th><th>Amount</th><th>Requested</th><th>Action</th></tr></thead>
-          <tbody>
-            ${adminState.pendingUnlocks.map((p,i) => `
-            <tr>
-              <td style="font-weight:600;">${p.userName}</td>
-              <td style="font-size:12px;color:var(--muted);">+254${p.phone}</td>
-              <td style="font-weight:700;color:var(--gold);">KSh 100</td>
-              <td style="font-size:12px;color:var(--muted);">${formatAdminTime(p.time)}</td>
-              <td>
-                <button class="action-btn success" onclick="confirmUnlock(${i})">✅ Confirm & Unlock</button>
-                <button class="action-btn danger" onclick="rejectUnlock(${i})">✕ Reject</button>
-              </td>
-            </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    </div>
-    ` : ''}
-
     ${adminState.pendingWithdrawals.length > 0 ? `
     <div style="margin-bottom:20px;">
       <div style="font-weight:600;font-size:14px;margin-bottom:10px;color:#fbbf24;">💸 Pending Withdrawal Requests (${adminState.pendingWithdrawals.length})</div>
@@ -1493,12 +1431,12 @@ function renderUsers() {
               <button class="action-btn success" onclick="showEditBalance(${u.id})" style="margin-left:6px;">Edit</button>
             </td>
             <td>
-              ${adminState.unlockedUsers[u.email] 
-                ? '<span class="status-badge unlocked">✓ Unlocked</span>' 
+              ${adminState.unlockedUsers[u.uid]
+                ? '<span class="status-badge unlocked">✓ Unlocked</span>'
                 : '<span class="status-badge inactive">Locked</span>'}
-              <button class="action-btn ${adminState.unlockedUsers[u.email]?'danger':'success'}" 
-                onclick="${adminState.unlockedUsers[u.email]?`revokeAccess(${u.id})`:`grantAccess(${u.id})`}" style="margin-left:6px;">
-                ${adminState.unlockedUsers[u.email]?'Revoke':'Unlock'}
+              <button class="action-btn ${adminState.unlockedUsers[u.uid]?'danger':'success'}"
+                onclick="${adminState.unlockedUsers[u.uid]?`revokeAccess(${u.id})`:`grantAccess(${u.id})`}" style="margin-left:6px;">
+                ${adminState.unlockedUsers[u.uid]?'Revoke':'Unlock'}
               </button>
             </td>
             <td style="font-size:12px;color:var(--muted);">${u.lastActive}</td>
@@ -1661,7 +1599,7 @@ function renderTransactions() {
       <div>
         <div style="font-weight:600;font-size:13px;">M-Pesa Integration Status</div>
         <div style="font-size:12px;color:var(--muted);margin-top:3px;">
-          Live via PayHero. Transactions above are real M-Pesa STK push payments processed through your PayHero account.
+          Transactions above are Daraja M-Pesa STK push payments confirmed by the secure server callback.
         </div>
       </div>
     </div>
@@ -1977,113 +1915,68 @@ function showProfileEdit(profileId) {
   render();
 }
 
-function confirmUnlock(index) {
-  const pending = adminState.pendingUnlocks[index];
-  if (!pending) return;
-
-  // Grant access in admin state
-  adminState.unlockedUsers[pending.userId] = true;
-
-  // Write unlock + remove pending request in Firestore
-  if (window.CGFirestore) {
-    window.CGFirestore.setUnlocked(pending.userId, true).catch(e => console.log(e));
-    if (pending._id) {
-      window.CGFirestore.removePendingUnlock(pending._id).catch(e => console.log(e));
-    }
-    window.CGFirestore.addTransaction({
-      user: pending.userName,
-      phone: '+254' + pending.phone,
-      amount: 100,
-      currency: 'KES',
-      status: 'completed',
-      ref: 'CG-' + pending.userName.split(' ')[0].toUpperCase() + '-' + Date.now()
-    }).catch(e => console.log(e));
-  }
-
-  // Optimistic local update
-  adminState.transactions.unshift({
-    id: 'TXN' + String(adminState.transactions.length + 1).padStart(3,'0'),
-    user: pending.userName,
-    phone: '+254' + pending.phone,
-    amount: 100,
-    currency: 'KES',
-    status: 'completed',
-    ref: 'CG-' + pending.userName.split(' ')[0].toUpperCase() + '-' + Date.now(),
-    time: new Date()
+async function adminApi(path, body) {
+  if (!window.CGAdminAuth?.currentUser) throw new Error('Admin sign-in required');
+  const token = await window.CGAdminAuth.currentUser.getIdToken();
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+    body: JSON.stringify(body)
   });
-
-  adminState.pendingUnlocks.splice(index, 1);
-  showAdminToast('Unlocked ' + pending.userName + ' successfully!');
-  render();
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Request failed');
+  return data;
 }
 
-function rejectUnlock(index) {
-  const pending = adminState.pendingUnlocks[index];
-  if (!pending) return;
-  if (window.CGFirestore && pending._id) {
-    window.CGFirestore.removePendingUnlock(pending._id).catch(e => console.log(e));
-  }
-  adminState.pendingUnlocks.splice(index, 1);
-  showAdminToast('Payment rejected for ' + pending.userName);
-  render();
-}
-
-function approveWithdrawal(index) {
+async function approveWithdrawal(index) {
   const w = adminState.pendingWithdrawals[index];
   if (!w) return;
-
-  const user = adminState.users.find(u => u.email === w.userEmail);
-  const currentBalance = user ? (user.balance || 0) : 0;
-  const newBalance = Math.max(0, currentBalance - Number(w.amount));
-
-  const finish = () => {
-    if (window.CGFirestore && w._id) {
-      window.CGFirestore.removePendingWithdrawal(w._id).catch(e => console.log(e));
-    }
+  try {
+    await adminApi('/api/admin-withdrawal', { withdrawalId: w._id, action: 'approve' });
     adminState.pendingWithdrawals.splice(index, 1);
-    showAdminToast(`✅ Approved KSh ${Number(w.amount).toFixed(2)} withdrawal for ${w.userName || w.userEmail}. Remember to send the M-Pesa payout manually.`);
+    showAdminToast(`✅ Approved KSh ${Number(w.amount).toFixed(2)} withdrawal. Remember to send the M-Pesa payout manually.`);
     render();
-  };
-
-  if (window.CGFirestore && w.userEmail) {
-    window.CGFirestore.setUserBalance(w.userEmail, newBalance)
-      .then(() => { if (user) user.balance = newBalance; finish(); })
-      .catch(e => { showAdminToast('Error updating balance: ' + e.message); });
-  } else {
-    finish();
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
   }
 }
 
-function rejectWithdrawal(index) {
+async function rejectWithdrawal(index) {
   const w = adminState.pendingWithdrawals[index];
   if (!w) return;
-  if (window.CGFirestore && w._id) {
-    window.CGFirestore.removePendingWithdrawal(w._id).catch(e => console.log(e));
+  try {
+    await adminApi('/api/admin-withdrawal', { withdrawalId: w._id, action: 'reject' });
+    adminState.pendingWithdrawals.splice(index, 1);
+    showAdminToast('Withdrawal request rejected');
+    render();
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
   }
-  adminState.pendingWithdrawals.splice(index, 1);
-  showAdminToast('Withdrawal request rejected for ' + (w.userName || w.userEmail));
+}
+
+async function grantAccess(userId) {
+  const user = adminState.users.find(u=>u.id===userId);
+  if (!user?.uid) return showAdminToast('This user record is missing its Firebase uid');
+  try {
+    await adminApi('/api/admin-access', { uid: user.uid, unlocked: true });
+    adminState.unlockedUsers[user.uid] = true;
+    showAdminToast('Full access granted to ' + user.name);
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
+  }
   render();
 }
 
-function grantAccess(userId) {
+async function revokeAccess(userId) {
   const user = adminState.users.find(u=>u.id===userId);
-  if (!user) return;
-  adminState.unlockedUsers[user.email] = true;
-  if (window.CGFirestore && user.email) {
-    window.CGFirestore.setUnlocked(user.email, true).catch(e => console.log(e));
+  if (!user?.uid) return showAdminToast('This user record is missing its Firebase uid');
+  try {
+    await adminApi('/api/admin-access', { uid: user.uid, unlocked: false });
+    delete adminState.unlockedUsers[user.uid];
+    showAdminToast('Access revoked for ' + user.name);
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
   }
-  showAdminToast('Full access granted to ' + user.name);
-  render();
-}
-
-function revokeAccess(userId) {
-  const user = adminState.users.find(u=>u.id===userId);
-  if (!user) return;
-  delete adminState.unlockedUsers[user.email];
-  if (window.CGFirestore && user.email) {
-    window.CGFirestore.setUnlocked(user.email, false).catch(e => console.log(e));
-  }
-  showAdminToast('Access revoked for ' + user.name);
   render();
 }
 
@@ -2108,31 +2001,20 @@ function deleteUser(userId) {
   }
 }
 
-function saveBalance(userId) {
+async function saveBalance(userId) {
   const balance = parseFloat(document.getElementById('modal-balance')?.value || 0);
-  const emailInput = document.getElementById('modal-balance-email')?.value?.trim();
   const user = adminState.users.find(u=>u.id===userId);
-
-  if (user) {
+  if (!user?.uid) {
+    showAdminToast('This user record is missing its Firebase uid');
+    adminState.modal = null;
+    return render();
+  }
+  try {
+    await adminApi('/api/admin-balance', { uid: user.uid, balance });
     user.balance = balance;
-    const emailKey = emailInput || user.email;
-
-    if (window.CGFirestore && emailKey) {
-      console.log('Writing balance', balance, 'to userBalances/', emailKey);
-      window.CGFirestore.setUserBalance(emailKey, balance)
-        .then(() => {
-          console.log('Balance write success for', emailKey);
-          showAdminToast('Balance updated to $' + balance.toFixed(2) + ' for ' + user.name);
-          render();
-        })
-        .catch(e => {
-          console.error('Balance write FAILED:', e);
-          showAdminToast('Error writing balance: ' + e.message);
-          render();
-        });
-    } else {
-      showAdminToast('Balance updated locally only (no email key)');
-    }
+    showAdminToast('Balance updated to KSh ' + balance.toFixed(2) + ' for ' + user.name);
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
   }
   adminState.modal = null;
   render();
@@ -2153,30 +2035,18 @@ function saveUser(userId) {
   render();
 }
 
-function toggleUserStatus(userId) {
+async function toggleUserStatus(userId) {
   const user = adminState.users.find(u=>u.id===userId);
-  if (!user) return;
-
-  const newStatus = user.status === 'active' ? 'inactive' : 'active';
-  user.status = newStatus; // optimistic local update
-
-  if (window.CGFirestore && user.email) {
-    const firestoreValue = newStatus === 'inactive' ? 'suspended' : 'active';
-    window.CGFirestore.setUserStatus(user.email, firestoreValue)
-      .then(() => {
-        showAdminToast(`✅ User ${user.name} ${newStatus === 'inactive' ? 'suspended' : 'activated'}`);
-        render();
-      })
-      .catch(e => {
-        console.error('Status write FAILED:', e);
-        user.status = user.status === 'active' ? 'inactive' : 'active'; // revert
-        showAdminToast('Error updating status: ' + e.message);
-        render();
-      });
-  } else {
-    showAdminToast('⚠️ Status updated locally only (no email on record)');
-    render();
+  if (!user?.uid) return showAdminToast('This user record is missing its Firebase uid');
+  const firestoreValue = user.status === 'active' ? 'suspended' : 'active';
+  try {
+    await adminApi('/api/admin-user-status', { uid: user.uid, status: firestoreValue });
+    user.status = firestoreValue === 'suspended' ? 'inactive' : 'active';
+    showAdminToast(`✅ User ${user.name} ${firestoreValue === 'suspended' ? 'suspended' : 'activated'}`);
+  } catch (error) {
+    showAdminToast('Error: ' + error.message);
   }
+  render();
 }
 
 // ============================================================
@@ -2301,6 +2171,7 @@ function setupAdminFirestoreListeners() {
       if (!exists) {
         adminState.users.push({
           id: adminState.users.length + 1,
+          uid: conv.userId || null,
           name: conv.userName,
           email: conv.userEmail,
           phone: 'N/A',

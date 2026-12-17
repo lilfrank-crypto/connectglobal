@@ -1,0 +1,76 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && request.auth.token.admin == true; }
+    function isOwnUid(uid) { return signedIn() && request.auth.uid == uid; }
+
+    match /unlockedUsers/{uid} {
+      allow read: if isOwnUid(uid) || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /userBalances/{uid} {
+      allow read: if isOwnUid(uid) || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /payments/{paymentId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /mpesaReceipts/{receipt} {
+      allow read, create, update, delete: if false;
+    }
+
+    match /pendingWithdrawals/{withdrawalId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /pendingUnlocks/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /conversations/{conversationId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && (request.resource.data.userId == request.auth.uid
+          || request.resource.data.userEmail == request.auth.token.email);
+      allow delete: if isAdmin();
+    }
+
+    match /userStatus/{uid} {
+      allow read: if isOwnUid(uid) || isAdmin();
+      allow write: if false;
+    }
+
+    match /profileEdits/{profileId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /transactions/{transactionId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /referrals/{id} {
+      allow read, write: if signedIn();
+    }
+
+    match /referralCodes/{code} {
+      allow read, write: if signedIn();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

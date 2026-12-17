@@ -1202,6 +1202,7 @@
       await setDoc(doc(db, 'conversations', id), {
         ...data,
         userEmail,
+        userId: data.userId || null,
         profileId: Number(profileId),
         updatedAt: serverTimestamp()
       }, { merge: true });
@@ -1234,35 +1235,24 @@
       });
     },
 
-    // Pending unlock requests
-    async addPendingUnlock(data) {
-      const id = data.userId + '_' + Date.now();
-      await setDoc(doc(db, 'pendingUnlocks', id), {
-        ...data,
-        createdAt: serverTimestamp()
-      });
-    },
-
-    listenPendingUnlocks(callback) {
-      return onSnap(collection(db, 'pendingUnlocks'), (snap) => {
-        const items = [];
-        snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
-        callback(items);
-      });
-    },
-
-    async removePendingUnlock(docId) {
-      await deleteDoc(doc(db, 'pendingUnlocks', docId));
-    },
-
-    // Unlocked users: unlockedUsers/{userEmail} -> { unlocked: true }
-    async setUnlocked(userEmail, value) {
-      await setDoc(doc(db, 'unlockedUsers', userEmail), { unlocked: value });
-    },
-
-    listenUnlocked(userEmail, callback) {
-      return onSnap(doc(db, 'unlockedUsers', userEmail), (snap) => {
+    // Unlock state is keyed by Firebase Auth uid.
+    listenUnlocked(uid, callback) {
+      return onSnap(doc(db, 'unlockedUsers', uid), (snap) => {
         callback(snap.exists() ? snap.data().unlocked : false);
+      });
+    },
+
+    listenUserPayments(uid, callback) {
+      const q = query(collection(db, 'payments'), where('uid', '==', uid));
+      return onSnap(q, (snap) => {
+        const payments = [];
+        snap.forEach(d => payments.push({ id: d.id, ...d.data() }));
+        payments.sort((a, b) => {
+          const aTime = a.createdAt?.toMillis?.() || 0;
+          const bTime = b.createdAt?.toMillis?.() || 0;
+          return bTime - aTime;
+        });
+        callback(payments[0] || null);
       });
     },
 
@@ -1275,26 +1265,15 @@
     },
 
     // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
-    listenUserStatus(userEmail, callback) {
-      return onSnap(doc(db, 'userStatus', userEmail), (snap) => {
+    listenUserStatus(uid, callback) {
+      return onSnap(doc(db, 'userStatus', uid), (snap) => {
         callback(snap.exists() ? snap.data().status : 'active');
       });
     },
 
-    // Withdrawal requests: pendingWithdrawals/{userEmail}_{timestamp}
-    async addPendingWithdrawal(data) {
-      const id = data.userEmail + '_' + Date.now();
-      await setDoc(doc(db, 'pendingWithdrawals', id), {
-        ...data,
-        status: 'awaiting_fee',
-        createdAt: serverTimestamp()
-      });
-      return id;
-    },
-
     // Live-watch this user's own pending withdrawal (there should only ever be one at a time)
-    listenMyPendingWithdrawal(userEmail, callback) {
-      const q = query(collection(db, 'pendingWithdrawals'), where('userEmail', '==', userEmail));
+    listenMyPendingWithdrawal(uid, callback) {
+      const q = query(collection(db, 'pendingWithdrawals'), where('uid', '==', uid));
       return onSnap(q, (snap) => {
         let found = null;
         snap.forEach(d => { found = { _id: d.id, ...d.data() }; });
@@ -1398,13 +1377,8 @@
       });
     },
 
-    // User balances — set by admin, read by user
-    async setUserBalance(userEmail, balance) {
-      await setDoc(doc(db, 'userBalances', userEmail), { balance, updatedAt: serverTimestamp() });
-    },
-
-    listenUserBalance(userEmail, callback) {
-      return onSnap(doc(db, 'userBalances', userEmail), (snap) => {
+    listenUserBalance(uid, callback) {
+      return onSnap(doc(db, 'userBalances', uid), (snap) => {
         callback(snap.exists() ? snap.data().balance : 0);
       });
     }
@@ -1546,6 +1520,8 @@ let state = {
   paywall: null,       // profileId pending unlock
   paywallPhone: '',
   stkSent: false,
+  paymentStatus: null,
+  checkoutRequestId: null,
   toast: null,
   balanceUSD: 0,
   showWithdraw: false,
@@ -1966,30 +1942,25 @@ async function initiateWithdrawFee() {
   }
 
   showToast('⏳ Sending M-Pesa prompt for the KSh 50 fee...');
-
-  // Save the withdrawal request to Firestore so admin sees it in real-time
+  let withdrawalId = null;
   try {
-    if (window.CGFirestore) {
-      await window.CGFirestore.addPendingWithdrawal({
-        userEmail: state.currentUser.email,
-        userName: state.currentUser.name,
-        amount: amount,
-        phone: phone
-      });
-    }
-  } catch(e) { console.log('Pending withdrawal save error:', e); }
-
-  // Charge the KSh 50 fee via M-Pesa STK push
-  try {
-    const res = await fetch('/api/stk-push', {
+    const idToken = await window.CGAuth.auth.currentUser.getIdToken();
+    const requestRes = await fetch('/api/withdrawal-request', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
+      body: JSON.stringify({ phone, amount })
+    });
+    const requestData = await requestRes.json();
+    if (!requestRes.ok) throw new Error(requestData.error || 'Withdrawal request failed');
+    withdrawalId = requestData.withdrawalId;
+
+    const res = await fetch('/api/mpesa-stk-push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
       body: JSON.stringify({
         phone: phone,
-        amount: 50,
-        reference: 'CGLOBAL-WD-FEE',
-        userEmail: state.currentUser?.email || '',
-        userName: state.currentUser?.name || ''
+        purpose: 'withdrawal_fee',
+        withdrawalId
       })
     });
     const data = await res.json();
@@ -2029,13 +2000,20 @@ function renderPaywallModal() {
         </div>
         <button class="btn-primary" onclick="initiateSTK()">📱 Pay KSh 100 via M-Pesa</button>
         <button class="btn-close" onclick="state.paywall=null;render()" style="width:100%;margin-top:10px;">Cancel</button>
+      ` : state.paymentStatus === 'success' ? `
+        <div class="stk-status">✅ Payment confirmed. Full access has been unlocked.</div>
+        <button class="btn-primary" onclick="state.paywall=null;state.stkSent=false;state.paymentStatus=null;render()" style="width:100%;margin-top:14px;">Continue</button>
+      ` : state.paymentStatus === 'failed' || state.paymentStatus === 'cancelled' || state.paymentStatus === 'expired' ? `
+        <div class="stk-status">⚠️ Payment ${state.paymentStatus}. Please try again.</div>
+        <button class="btn-primary" onclick="state.stkSent=false;state.paymentStatus=null;render()">Try again</button>
+        <button class="btn-close" onclick="state.paywall=null;state.stkSent=false;state.paymentStatus=null;render()" style="width:100%;margin-top:10px;">Close</button>
       ` : `
         <div class="stk-status">
           📱 Payment request sent to your phone!<br>
           <strong>Enter your M-Pesa PIN to complete the payment.</strong>
         </div>
         <div style="margin-top:16px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2);border-radius:12px;padding:14px;font-size:13px;color:rgba(226,226,240,0.7);line-height:1.6;">
-          ⏳ Once your payment is confirmed, our team will manually verify and unlock your full access. This usually takes a few minutes.
+          ⏳ Waiting for payment confirmation. You can close this window and status will continue updating.
         </div>
         <button class="btn-close" onclick="state.paywall=null;state.stkSent=false;render()" style="width:100%;margin-top:14px;">Close</button>
       `}
@@ -2582,6 +2560,7 @@ function sendMessage() {
 function saveConversationToFirestore(profileId, profile) {
   if (!window.CGFirestore || !state.currentUser) return;
   window.CGFirestore.saveConversation(state.currentUser.email, profileId, {
+    userId: state.currentUser.uid,
     userName: state.currentUser.name,
     userEmail: state.currentUser.email,
     profileName: profile.name,
@@ -2625,7 +2604,7 @@ function setupFirestoreListeners() {
   firestoreUnsubscribers.push(unsubAllConvs);
 
   // Listen for unlock status (per-user)
-  const unsubUnlock = window.CGFirestore.listenUnlocked(email, (unlocked) => {
+  const unsubUnlock = window.CGFirestore.listenUnlocked(state.currentUser.uid, (unlocked) => {
     if (unlocked && !state.unlockedGlobal) {
       state.unlockedGlobal = true;
       Object.keys(state.conversations).forEach(pid => state.unlockedProfiles[pid] = true);
@@ -2641,15 +2620,24 @@ function setupFirestoreListeners() {
   });
   firestoreUnsubscribers.push(unsubUnlock);
 
+  const unsubPayment = window.CGFirestore.listenUserPayments(state.currentUser.uid, (payment) => {
+    if (!payment || payment.purpose !== 'paywall') return;
+    state.checkoutRequestId = payment.checkoutRequestId || payment.id;
+    state.paymentStatus = payment.status;
+    state.stkSent = ['pending', 'success', 'failed', 'cancelled', 'expired'].includes(payment.status);
+    render();
+  });
+  firestoreUnsubscribers.push(unsubPayment);
+
   // Listen for account status (admin can suspend/lock accounts)
-  const unsubStatus = window.CGFirestore.listenUserStatus(email, (status) => {
+  const unsubStatus = window.CGFirestore.listenUserStatus(state.currentUser.uid, (status) => {
     state.suspended = (status === 'suspended' || status === 'inactive');
     render();
   });
   firestoreUnsubscribers.push(unsubStatus);
 
   // Listen for balance updates from admin — reflects instantly on user's dashboard
-  const unsubBalance = window.CGFirestore.listenUserBalance(email, (balance) => {
+  const unsubBalance = window.CGFirestore.listenUserBalance(state.currentUser.uid, (balance) => {
     if (balance !== state.balanceUSD) {
       state.balanceUSD = balance;
       render();
@@ -2658,7 +2646,7 @@ function setupFirestoreListeners() {
   firestoreUnsubscribers.push(unsubBalance);
 
   // Listen for my own pending withdrawal request (if any)
-  const unsubWithdraw = window.CGFirestore.listenMyPendingWithdrawal(email, (pending) => {
+  const unsubWithdraw = window.CGFirestore.listenMyPendingWithdrawal(state.currentUser.uid, (pending) => {
     state.myPendingWithdrawal = pending;
     render();
   });
@@ -2694,49 +2682,61 @@ async function initiateSTK() {
   }
 
   showToast('⏳ Sending M-Pesa prompt to your phone...');
+  state.paymentStatus = 'pending';
 
-  // Save pending payment to Firestore so admin sees it in real-time
   try {
-    if (window.CGFirestore) {
-      await window.CGFirestore.addPendingUnlock({
-        userId: state.currentUser.email,
-        userName: state.currentUser.name,
-        phone: phone
-      });
-    }
-  } catch(e) { console.log('Pending unlock save error:', e); }
-
-  // TinyPesa STK Push via our secure serverless function
-  try {
-    const res = await fetch('/api/stk-push', {
+    const idToken = await window.CGAuth.auth.currentUser.getIdToken();
+    const res = await fetch('/api/mpesa-stk-push', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`
+      },
       body: JSON.stringify({
         phone: phone,
-        amount: 100,
-        userEmail: state.currentUser?.email || '',
-        userName: state.currentUser?.name || ''
+        purpose: 'paywall'
       })
     });
     const data = await res.json();
-    console.log('Daraja STK response:', data);
 
     if (!data.success) {
       showToast('⚠️ ' + (data.error || 'Payment request failed — try again'));
       state.stkSent = false;
+      state.paymentStatus = 'failed';
       render();
       return;
     }
+    state.checkoutRequestId = data.checkoutRequestId;
   } catch(err) {
-    console.log('STK push request error:', err.message);
-    // Still show the waiting screen — Safaricom may have processed it
+    state.paymentStatus = 'failed';
   }
 
   state.stkSent = true;
   render();
+  pollPaymentStatus();
 }
 
-
+async function pollPaymentStatus() {
+  if (!state.checkoutRequestId || !window.CGAuth?.auth?.currentUser) return;
+  try {
+    const idToken = await window.CGAuth.auth.currentUser.getIdToken();
+    const res = await fetch('/api/mpesa-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
+      body: JSON.stringify({ checkoutRequestId: state.checkoutRequestId })
+    });
+    const data = await res.json();
+    if (res.ok && data.status) {
+      state.paymentStatus = data.status;
+      if (data.status === 'pending') {
+        setTimeout(pollPaymentStatus, 15000);
+      }
+      render();
+    }
+  } catch (error) {
+    setTimeout(pollPaymentStatus, 15000);
+  }
+}
 
 async function uploadUserPhoto() {
   const fileInput = document.getElementById('user-photo-upload');

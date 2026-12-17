@@ -747,7 +747,7 @@
     getFirestore, collection, doc, setDoc, getDoc, getDocs,
     onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
-  import { getAuth, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+  import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 
   const firebaseConfig = {
     apiKey: "AIzaSyCRpHTVqVPC_rX54auYGcIk3xy4yMOVQ2o",
@@ -761,7 +761,19 @@
   const fbApp = initializeApp(firebaseConfig);
   const db = getFirestore(fbApp);
   const auth = getAuth(fbApp);
-  window.CGAdminAuth = auth;
+  window.CGAdminAuth = {
+    auth,
+    async signIn(email, password) {
+      const credential = await signInWithEmailAndPassword(auth, email, password);
+      const token = await credential.user.getIdTokenResult(true);
+      if (token.claims.admin !== true) {
+        await signOut(auth);
+        throw new Error('This account does not have administrator access.');
+      }
+      return credential.user;
+    },
+    async signOut() { await signOut(auth); }
+  };
 
   // Wraps onSnapshot with a shared error handler so the admin gets a visible warning
   // the moment Firestore rules/config break — rather than data silently failing to load.
@@ -779,18 +791,18 @@
   window.CGFirestore = {
     db,
 
-    async saveConversation(userEmail, profileId, data) {
-      const id = userEmail + '_' + profileId;
+    async saveConversation(uid, profileId, data, existingId = null) {
+      const id = existingId || `${uid}_${profileId}`;
       await setDoc(doc(db, 'conversations', id), {
         ...data,
-        userEmail,
+        userId: uid,
         profileId: Number(profileId),
         updatedAt: serverTimestamp()
       }, { merge: true });
     },
 
-    listenConversation(userEmail, profileId, callback) {
-      const id = userEmail + '_' + profileId;
+    listenConversation(uid, profileId, callback) {
+      const id = `${uid}_${profileId}`;
       return onSnap(doc(db, 'conversations', id), (snap) => {
         callback(snap.exists() ? snap.data() : null);
       });
@@ -820,6 +832,32 @@
       });
     },
 
+    listenReports(callback) {
+      return onSnap(query(collection(db, 'reports'), orderBy('createdAt', 'desc')), (snap) => {
+        callback(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      });
+    },
+
+    async resolveReport(reportId) {
+      await updateDoc(doc(db, 'reports', reportId), {
+        status: 'resolved',
+        resolvedAt: serverTimestamp()
+      });
+    },
+
+    listenAccountDeletionRequests(callback) {
+      return onSnap(query(collection(db, 'accountDeletionRequests'), orderBy('requestedAt', 'desc')), (snap) => {
+        callback(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      });
+    },
+
+    async markDeletionRequestReviewed(uid) {
+      await updateDoc(doc(db, 'accountDeletionRequests', uid), {
+        status: 'reviewed',
+        updatedAt: serverTimestamp()
+      });
+    },
+
     // Withdrawal requests
     listenPendingWithdrawals(callback) {
       return onSnap(collection(db, 'pendingWithdrawals'), (snap) => {
@@ -827,30 +865,6 @@
         snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
         callback(items);
       });
-    },
-
-    async removePendingWithdrawal(docId) {
-      await deleteDoc(doc(db, 'pendingWithdrawals', docId));
-    },
-
-    // Fully wipe a user's data from Firestore (conversations, status, balance, unlock, pending requests).
-    // Note: this does NOT delete their Firebase Authentication login — that requires a server-side
-    // Admin SDK call. This removes them from the dashboard and erases their in-app data/history.
-    async deleteUserAccount(userEmail) {
-      await Promise.all([
-        deleteDoc(doc(db, 'unlockedUsers', userEmail)).catch(()=>{}),
-        deleteDoc(doc(db, 'userStatus', userEmail)).catch(()=>{}),
-        deleteDoc(doc(db, 'userBalances', userEmail)).catch(()=>{}),
-      ]);
-
-      const convSnap = await getDocs(query(collection(db, 'conversations'), where('userEmail','==',userEmail)));
-      await Promise.all(convSnap.docs.map(d => deleteDoc(d.ref)));
-
-      const puSnap = await getDocs(query(collection(db, 'pendingUnlocks'), where('userId','==',userEmail)));
-      await Promise.all(puSnap.docs.map(d => deleteDoc(d.ref)));
-
-      const pwSnap = await getDocs(query(collection(db, 'pendingWithdrawals'), where('userEmail','==',userEmail)));
-      await Promise.all(pwSnap.docs.map(d => deleteDoc(d.ref)));
     },
 
     async saveProfileEdit(profileId, data) {
@@ -866,14 +880,6 @@
         const edits = {};
         snap.forEach(d => { edits[d.id] = d.data(); });
         callback(edits);
-      });
-    },
-
-    async addTransaction(data) {
-      const id = 'TXN_' + Date.now();
-      await setDoc(doc(db, 'transactions', id), {
-        ...data,
-        createdAt: serverTimestamp()
       });
     },
 
@@ -893,11 +899,6 @@
       });
     },
 
-    listenUserBalance(userEmail, callback) {
-      return onSnap(doc(db, 'userBalances', userEmail), (snap) => {
-        callback(snap.exists() ? snap.data().balance : 0);
-      });
-    }
   };
 
   window.dispatchEvent(new Event('cgFirebaseReady'));
@@ -931,10 +932,14 @@ let adminState = {
   transactions: [],
   referrals: [],
 
-  pendingUnlocks: [], // { userId, userName, phone, time } — users who paid, waiting for admin unlock
   unlockedUsers: {}, // userId -> true
-  userStatuses: {}, // userEmail -> 'active' | 'suspended'
+  userStatuses: {}, // uid -> 'active' | 'suspended'
+  reports: [],
+  deletionRequests: [],
   pendingWithdrawals: [], // { userEmail, userName, amount, phone } — awaiting fee verification + payout
+  overviewConvKeys: [],
+  visibleConvKeys: [],
+  messageUserKeys: [],
 
   activeConv: null,
   activeMsgUser: null, // userEmail whose profile-conversations are being browsed
@@ -946,8 +951,6 @@ let adminState = {
   editUser: null,  // user being edited in modal
   firestoreError: null, // set when Firestore listeners start failing (likely a security rules problem)
 };
-
-const ADMIN_CREDS = { user: 'admin', pass: 'franklink.01' };
 
 // ============================================================
 // RENDER
@@ -987,8 +990,8 @@ function renderLogin() {
       <div class="admin-badge">🔐 Admin Access Only</div>
       
       <div class="form-group">
-        <label class="form-label">Username</label>
-        <input class="form-input" id="admin-user" type="text" placeholder="admin">
+        <label class="form-label">Administrator email</label>
+        <input class="form-input" id="admin-email" type="email" placeholder="admin@example.com">
       </div>
       <div class="form-group">
         <label class="form-label">Password</label>
@@ -1028,6 +1031,10 @@ function renderAdmin() {
         <span>👥</span> Users
         <span style="margin-left:auto;font-size:11px;color:var(--muted);">${adminState.users.length}</span>
       </button>
+      <button class="nav-link ${adminState.page==='moderation'?'active':''}" onclick="setPage('moderation')">
+        <span>🛡️</span> Moderation
+        <span class="badge">${adminState.reports.filter(report => report.status === 'open').length}</span>
+      </button>
       <button class="nav-link ${adminState.page==='profiles'?'active':''}" onclick="setPage('profiles')">
         <span>🌍</span> Profiles
         <span style="margin-left:auto;font-size:11px;color:var(--muted);">50</span>
@@ -1055,7 +1062,7 @@ function renderAdmin() {
             <div style="font-weight:600;font-size:13px;color:#f87171;">Firestore connection issue detected</div>
             <div style="font-size:12px;color:var(--muted);margin-top:3px;">
               Some data may not be loading or saving. This usually means your Firestore security rules are blocking reads/writes, or the project is unreachable. Check the Firebase Console → Firestore → Rules.
-              ${adminState.firestoreError !== 'Unknown error' ? `<br><span style="font-family:monospace;font-size:11px;opacity:0.8;">${adminState.firestoreError}</span>` : ''}
+              ${adminState.firestoreError !== 'Unknown error' ? `<br><span style="font-family:monospace;font-size:11px;opacity:0.8;">${escapeAdminHtml(adminState.firestoreError)}</span>` : ''}
             </div>
           </div>
           <button onclick="dismissFirestoreError()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;">✕</button>
@@ -1064,6 +1071,7 @@ function renderAdmin() {
       ${adminState.page==='overview' ? renderOverview(totalRevenue, activeUsers, totalConvs) : ''}
       ${adminState.page==='messages' ? renderMessages() : ''}
       ${adminState.page==='users' ? renderUsers() : ''}
+      ${adminState.page==='moderation' ? renderModeration() : ''}
       ${adminState.page==='profiles' ? renderProfiles() : ''}
       ${adminState.page==='transactions' ? renderTransactions() : ''}
       ${adminState.page==='analytics' ? renderAnalytics(totalRevenue) : ''}
@@ -1081,6 +1089,9 @@ function renderAdmin() {
       <button class="admin-bottom-nav-item ${adminState.page==='users'?'active':''}" onclick="setPage('users')">
         <span class="icon">👥</span>Users
       </button>
+      <button class="admin-bottom-nav-item ${adminState.page==='moderation'?'active':''}" onclick="setPage('moderation')">
+        <span class="icon">🛡️</span>Safety
+      </button>
       <button class="admin-bottom-nav-item ${adminState.page==='profiles'?'active':''}" onclick="setPage('profiles')">
         <span class="icon">🌍</span>Profiles
       </button>
@@ -1090,12 +1101,13 @@ function renderAdmin() {
     </nav>
     
     ${adminState.modal ? renderModal() : ''}
-    ${adminState.toast ? `<div class="toast">${adminState.toast}</div>` : ''}
+    ${adminState.toast ? `<div class="toast">${escapeAdminHtml(adminState.toast)}</div>` : ''}
   </div>
   `;
 }
 
 function renderOverview(revenue, activeUsers, convs) {
+  adminState.overviewConvKeys = Object.keys(adminState.conversations);
   return `
   <div>
     <div class="page-header">
@@ -1107,17 +1119,6 @@ function renderOverview(revenue, activeUsers, convs) {
         ● System Online
       </div>
     </div>
-    
-    ${adminState.pendingUnlocks.length > 0 ? `
-    <div style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:14px 18px;margin-bottom:20px;display:flex;align-items:center;gap:14px;">
-      <div style="font-size:22px;">🔔</div>
-      <div style="flex:1;">
-        <div style="font-weight:600;font-size:13px;color:#fbbf24;">${adminState.pendingUnlocks.length} payment${adminState.pendingUnlocks.length>1?'s':''} pending confirmation</div>
-        <div style="font-size:12px;color:var(--muted);margin-top:2px;">${adminState.pendingUnlocks.map(p=>p.userName).join(', ')} — verify M-Pesa and unlock</div>
-      </div>
-      <button onclick="setPage('users')" style="background:rgba(245,158,11,0.2);border:1px solid rgba(245,158,11,0.4);color:#fbbf24;padding:7px 16px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;font-family:'Inter',sans-serif;">Review →</button>
-    </div>
-    ` : ''}
     
     <div class="stats-grid">
       <div class="stat-card">
@@ -1155,10 +1156,10 @@ function renderOverview(revenue, activeUsers, convs) {
         <table>
           <thead><tr><th>User</th><th>Profile</th><th>Messages</th></tr></thead>
           <tbody>
-            ${Object.values(adminState.conversations).map(c => `
-            <tr style="cursor:pointer;" onclick="setPage('messages');openMsgUser('${c.userEmail}');openConv('${Object.keys(adminState.conversations).find(k=>adminState.conversations[k]===c)}')">
-              <td><div class="user-cell"><img class="user-avatar-sm" src="${c.profilePhoto}" onerror="this.style.display='none'">${c.userName}</div></td>
-              <td style="color:var(--accent2);">${c.profileName}</td>
+            ${Object.values(adminState.conversations).map((c, index) => `
+            <tr style="cursor:pointer;" onclick="openOverviewConversation(${index})">
+              <td><div class="user-cell"><img class="user-avatar-sm" src="${safeAdminImageUrl(c.profilePhoto)}" onerror="this.style.display='none'">${escapeAdminHtml(c.userName)}</div></td>
+              <td style="color:var(--accent2);">${escapeAdminHtml(c.profileName)}</td>
               <td>${c.messages.length}</td>
             </tr>
             `).join('')}
@@ -1176,9 +1177,9 @@ function renderOverview(revenue, activeUsers, convs) {
           <tbody>
             ${adminState.transactions.slice(0,5).map(t => `
             <tr>
-              <td>${t.user}</td>
-              <td style="font-weight:600;">KSh ${t.amount}</td>
-              <td><span class="status-badge ${t.status==='completed'?'active':'inactive'}">${t.status}</span></td>
+              <td>${escapeAdminHtml(t.user)}</td>
+              <td style="font-weight:600;">KSh ${Number(t.amount).toFixed(2)}</td>
+              <td><span class="status-badge ${t.status==='completed'?'active':'inactive'}">${escapeAdminHtml(t.status)}</span></td>
             </tr>
             `).join('')}
           </tbody>
@@ -1219,6 +1220,25 @@ function openConv(key) {
   render();
 }
 
+function openMsgUserByIndex(index) {
+  const email = adminState.messageUserKeys[index];
+  if (email) openMsgUser(email);
+}
+
+function openActiveGroupConversation(index) {
+  const key = adminState.visibleConvKeys[index];
+  if (key) openConv(key);
+}
+
+function openOverviewConversation(index) {
+  const key = adminState.overviewConvKeys[index];
+  const conv = key ? adminState.conversations[key] : null;
+  if (!conv) return;
+  setPage('messages');
+  openMsgUser(conv.userEmail);
+  openConv(key);
+}
+
 function renderMessages() {
   const convKeys = Object.keys(adminState.conversations);
   const isMobile = typeof window !== 'undefined' && window.innerWidth <= 900;
@@ -1247,9 +1267,11 @@ function renderMessages() {
     if (convIsUnread(key, c)) g.hasUnread = true;
   });
   const sortedUsers = Object.values(userGroups).sort((a,b) => b.latestTime - a.latestTime);
+  adminState.messageUserKeys = sortedUsers.map(group => group.userEmail);
 
   const showingProfileList = !!adminState.activeMsgUser;
   const activeGroup = showingProfileList ? userGroups[adminState.activeMsgUser] : null;
+  adminState.visibleConvKeys = activeGroup ? activeGroup.convKeys : [];
 
   // If the user we were browsing has no conversations left (e.g. deleted), fall back to the users list
   if (showingProfileList && !activeGroup) {
@@ -1269,11 +1291,11 @@ function renderMessages() {
           <div style="padding:12px 16px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">
             Users (${sortedUsers.length})
           </div>
-          ${sortedUsers.map(g => `
-          <div class="conv-item" onclick="openMsgUser('${g.userEmail}')">
-            <div class="user-avatar-circle">${(g.userName||'?')[0].toUpperCase()}</div>
+          ${sortedUsers.map((g, index) => `
+          <div class="conv-item" onclick="openMsgUserByIndex(${index})">
+            <div class="user-avatar-circle">${escapeAdminHtml((g.userName||'?')[0].toUpperCase())}</div>
             <div style="flex:1;min-width:0;">
-              <div class="conv-name">${g.userName}${g.hasUnread ? '<span class="unread-dot"></span>' : ''}</div>
+              <div class="conv-name">${escapeAdminHtml(g.userName)}${g.hasUnread ? '<span class="unread-dot"></span>' : ''}</div>
               <div class="conv-preview">${g.convKeys.length} conversation${g.convKeys.length!==1?'s':''}</div>
             </div>
             <div style="font-size:10px;color:var(--muted);flex-shrink:0;">${formatAdminTime(g.latestTime)}</div>
@@ -1285,18 +1307,18 @@ function renderMessages() {
             <button onclick="adminState.activeMsgUser=null;adminState.activeConv=null;render()" style="background:none;border:none;color:var(--accent2);font-size:13px;font-weight:600;cursor:pointer;padding:0;">← All Users</button>
           </div>
           <div style="padding:10px 16px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);">
-            ${activeGroup.userName}'s conversations
+            ${escapeAdminHtml(activeGroup.userName)}'s conversations
           </div>
-          ${activeGroup.convKeys.map(key => {
+          ${activeGroup.convKeys.map((key, index) => {
             const c = adminState.conversations[key];
             const last = c.messages[c.messages.length-1];
-            const lastContent = last?.content?.startsWith('__img__') ? '📷 Photo' : (last?.content || 'No messages');
+            const lastContent = last?.content?.startsWith('__img__') ? '📷 Photo' : escapeAdminHtml(last?.content || 'No messages');
             const unread = convIsUnread(key, c);
             return `
-            <div class="conv-item ${adminState.activeConv===key?'active':''}" onclick="openConv('${key}')">
-              <img class="conv-avatar" src="${c.profilePhoto}" alt="${c.profileName}" onerror="this.style.display='none'">
+            <div class="conv-item ${adminState.activeConv===key?'active':''}" onclick="openActiveGroupConversation(${index})">
+              <img class="conv-avatar" src="${safeAdminImageUrl(c.profilePhoto)}" alt="${escapeAdminHtml(c.profileName)}" onerror="this.style.display='none'">
               <div style="flex:1;min-width:0;">
-                <div class="conv-name">as ${c.profileName}${unread ? '<span class="unread-dot"></span>' : ''}</div>
+                <div class="conv-name">as ${escapeAdminHtml(c.profileName)}${unread ? '<span class="unread-dot"></span>' : ''}</div>
                 <div class="conv-preview">${lastContent}</div>
               </div>
             </div>
@@ -1324,10 +1346,10 @@ function renderReplyPanel(showBackBtn) {
   <div class="reply-panel" style="${showBackBtn ? 'height:calc(100vh - 130px);display:flex;flex-direction:column;' : ''}">
     <div class="reply-header">
       ${showBackBtn ? `<button onclick="adminState.activeConv=null;render()" style="background:none;border:none;color:var(--accent2);font-size:14px;font-weight:600;cursor:pointer;font-family:'Inter',sans-serif;padding:0;margin-right:8px;">← Back</button>` : ''}
-      <img src="${conv.profilePhoto}" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0;" onerror="this.style.display='none'">
+      <img src="${safeAdminImageUrl(conv.profilePhoto)}" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0;" onerror="this.style.display='none'">
       <div>
-        <div style="font-size:13px;font-weight:600;">Replying as ${conv.profileName}</div>
-        <div style="font-size:11px;color:var(--muted);">to ${conv.userName}</div>
+        <div style="font-size:13px;font-weight:600;">Replying as ${escapeAdminHtml(conv.profileName)}</div>
+        <div style="font-size:11px;color:var(--muted);">to ${escapeAdminHtml(conv.userName)}</div>
       </div>
       <div style="margin-left:auto;font-size:11px;color:var(--success);">● Live</div>
     </div>
@@ -1335,16 +1357,16 @@ function renderReplyPanel(showBackBtn) {
     <div class="reply-messages" id="admin-messages" style="flex:1;overflow-y:auto;">
       ${(conv.messages || []).map(m => `
       <div class="msg-bubble ${m.role==='user'?'user':'admin'}">
-        <div style="font-size:10px;margin-bottom:4px;opacity:0.6;">${m.role==='user'?conv.userName:conv.profileName} · ${formatAdminTime(m.time)}</div>
-        ${m.content.startsWith('__img__')
-          ? `<img src="${m.content.slice(7)}" style="max-width:180px;border-radius:8px;display:block;" referrerpolicy="no-referrer">`
-          : m.content}
+        <div style="font-size:10px;margin-bottom:4px;opacity:0.6;">${escapeAdminHtml(m.role==='user'?conv.userName:conv.profileName)} · ${formatAdminTime(m.time)}</div>
+        ${String(m.content || '').startsWith('__img__')
+          ? `<img src="${safeAdminImageUrl(String(m.content).slice(7))}" style="max-width:180px;border-radius:8px;display:block;" referrerpolicy="no-referrer" alt="Shared image">`
+          : escapeAdminHtml(m.content)}
       </div>
       `).join('')}
     </div>
     
     <div class="reply-input-area" style="flex-shrink:0;">
-      <textarea class="reply-input" id="admin-reply-input" placeholder="Type reply as ${conv.profileName}..." rows="2"
+      <textarea class="reply-input" id="admin-reply-input" placeholder="Type reply as ${escapeAdminHtml(conv.profileName)}..." rows="2"
         onkeydown="handleAdminKey(event)"></textarea>
       <button class="send-btn" onclick="sendAdminReply()">Send ↑</button>
     </div>
@@ -1363,7 +1385,7 @@ function renderUsers() {
   <div>
     <div class="page-header">
       <div class="page-title">User Management</div>
-      <input class="search-input" placeholder="Search users..." value="${adminState.search}" 
+      <input class="search-input" placeholder="Search users..." value="${escapeAdminHtml(adminState.search)}"
         oninput="adminState.search=this.value;render()">
     </div>
 
@@ -1376,8 +1398,8 @@ function renderUsers() {
           <tbody>
             ${adminState.pendingWithdrawals.map((w,i) => `
             <tr>
-              <td style="font-weight:600;">${w.userName || w.userEmail}</td>
-              <td style="font-size:12px;color:var(--muted);">+254${w.phone}</td>
+              <td style="font-weight:600;">${escapeAdminHtml(w.userName || w.userEmail)}</td>
+              <td style="font-size:12px;color:var(--muted);">${escapeAdminHtml(w.phone)}</td>
               <td style="font-weight:700;color:var(--accent2);">KSh ${Number(w.amount).toFixed(2)}</td>
               <td style="font-weight:700;color:var(--gold);">KSh 50</td>
               <td style="font-size:12px;color:var(--muted);">${formatAdminTime(w.createdAt)}</td>
@@ -1415,16 +1437,16 @@ function renderUsers() {
             <td>
               <div class="user-cell">
                 <div style="width:32px;height:32px;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:white;flex-shrink:0;">
-                  ${u.name[0]}
+                  ${escapeAdminHtml((u.name || '?')[0])}
                 </div>
                 <div>
-                  <div style="font-weight:600;font-size:13px;">${u.name}</div>
-                  <div style="font-size:11px;color:var(--muted);">${u.email}</div>
+                  <div style="font-weight:600;font-size:13px;">${escapeAdminHtml(u.name)}</div>
+                  <div style="font-size:11px;color:var(--muted);">${escapeAdminHtml(u.email)}</div>
                 </div>
               </div>
             </td>
-            <td style="font-size:12px;color:var(--muted);">${u.phone}</td>
-            <td><span class="status-badge ${u.status}">${u.status}</span></td>
+            <td style="font-size:12px;color:var(--muted);">${escapeAdminHtml(u.phone)}</td>
+            <td><span class="status-badge ${u.status === 'active' ? 'active' : 'inactive'}">${escapeAdminHtml(u.status)}</span></td>
             <td><span style="font-weight:600;">${u.msgCount}</span></td>
             <td>
               <span style="font-weight:700;color:var(--success);">KSh ${u.balance.toFixed(2)}</span>
@@ -1443,7 +1465,6 @@ function renderUsers() {
             <td>
               <button class="action-btn edit" onclick="showEditUser(${u.id})">Edit</button>
               <button class="action-btn danger" onclick="toggleUserStatus(${u.id})">${u.status==='active'?'Suspend':'Activate'}</button>
-              <button class="action-btn danger" onclick="deleteUser(${u.id})">🗑 Delete</button>
             </td>
           </tr>
           `).join('')}
@@ -1452,6 +1473,57 @@ function renderUsers() {
     </div>
   </div>
   `;
+}
+
+function renderModeration() {
+  const openCount = adminState.reports.filter(report => report.status === 'open').length;
+  return `
+  <section>
+    <div class="page-header">
+      <div class="page-title">Trust &amp; Safety</div>
+      <div class="page-subtitle">Review user reports and account deletion requests.</div>
+    </div>
+    <div class="table-card">
+      <h3 style="padding:16px 16px 0;">Reports (${openCount} open)</h3>
+      ${adminState.reports.length ? `
+      <table>
+        <thead><tr><th>Report</th><th>Target</th><th>Status</th><th>Context</th><th>Action</th></tr></thead>
+        <tbody>
+          ${adminState.reports.map((report, index) => `
+          <tr>
+            <td>${escapeAdminHtml(report.reason)}<br><small>${escapeAdminHtml(report.reporterName || report.reporterUid)}</small></td>
+            <td>${escapeAdminHtml(report.profileName || 'Account')}<br><small>${report.targetUid ? `UID ${escapeAdminHtml(report.targetUid)}` : `Profile ${escapeAdminHtml(report.profileId ?? '')}`}</small></td>
+            <td>${escapeAdminHtml(report.status || 'open')}</td>
+            <td><details><summary>View context</summary>
+              <p>${escapeAdminHtml(report.messageText || report.details || 'No message context attached.')}</p>
+              ${report.details && report.messageText ? `<p>${escapeAdminHtml(report.details)}</p>` : ''}
+              <small>Submitted ${escapeAdminHtml(formatAdminTime(report.createdAt))}</small>
+            </details></td>
+            <td>
+              ${report.status === 'open' ? `<button class="action-btn success" onclick="resolveModerationReport(${index})">Resolve</button>` : ''}
+              ${report.targetUid ? `<button class="action-btn danger" onclick="toggleReportedAccount(${index})">${adminState.userStatuses[report.targetUid] === 'suspended' ? 'Restore' : 'Suspend'}</button>` : ''}
+            </td>
+          </tr>`).join('')}
+        </tbody>
+      </table>` : '<p style="padding:16px;color:var(--muted);">No reports have been submitted.</p>'}
+    </div>
+    <div class="table-card" style="margin-top:20px;">
+      <h3 style="padding:16px 16px 0;">Account deletion requests</h3>
+      ${adminState.deletionRequests.length ? `
+      <table>
+        <thead><tr><th>Account UID</th><th>Email</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${adminState.deletionRequests.map((request, index) => `
+          <tr>
+            <td>${escapeAdminHtml(request.uid)}</td>
+            <td>${escapeAdminHtml(request.email || '')}</td>
+            <td>${escapeAdminHtml(formatAdminTime(request.requestedAt))}</td>
+            <td>${escapeAdminHtml(request.status)}</td>
+            <td>${request.status === 'requested' ? `<button class="action-btn success" onclick="markDeletionReviewed(${index})">Mark reviewed</button>` : ''}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>` : '<p style="padding:16px;color:var(--muted);">No deletion requests.</p>'}
+    </div>
+  </section>`;
 }
 
 const ALL_PROFILES_FULL = [
@@ -1520,7 +1592,7 @@ function renderProfiles() {
   <div>
     <div class="page-header">
       <div class="page-title">Profile Management</div>
-      <input class="search-input" placeholder="Search by name or country..." value="${adminState.search}"
+      <input class="search-input" placeholder="Search by name or country..." value="${escapeAdminHtml(adminState.search)}"
         oninput="adminState.search=this.value;render()">
     </div>
 
@@ -1529,10 +1601,10 @@ function renderProfiles() {
     <div class="profiles-grid-admin">
       ${filtered.map(p => `
       <div class="profile-admin-card">
-        <img class="profile-admin-photo" src="${p.photo}" alt="${p.name}" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/300?img=10'">
+        <img class="profile-admin-photo" src="${safeAdminImageUrl(p.photo)}" alt="${escapeAdminHtml(p.name)}" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/300?img=10'">
         <div class="profile-admin-body">
-          <div class="profile-admin-name">${p.name}${edits[p.id] ? ' <span style="color:var(--accent2);font-size:10px;">●edited</span>' : ''}</div>
-          <div class="profile-admin-meta">📍 ${p.city || ''}${p.city ? ', ' : ''}${p.country}</div>
+          <div class="profile-admin-name">${escapeAdminHtml(p.name)}${edits[p.id] ? ' <span style="color:var(--accent2);font-size:10px;">●edited</span>' : ''}</div>
+          <div class="profile-admin-meta">📍 ${escapeAdminHtml(p.city || '')}${p.city ? ', ' : ''}${escapeAdminHtml(p.country)}</div>
           <div class="profile-admin-actions">
             <button class="action-btn edit" onclick="showProfileEdit(${p.id})">Edit Profile</button>
           </div>
@@ -1581,12 +1653,12 @@ function renderTransactions() {
         <tbody>
           ${adminState.transactions.map(t => `
           <tr>
-            <td style="font-family:monospace;font-size:12px;color:var(--accent2);">${t._id || '—'}</td>
-            <td style="font-weight:600;">${t.user}</td>
-            <td style="font-size:12px;color:var(--muted);">${t.phone}</td>
-            <td style="font-weight:700;color:var(--success);">KSh ${t.amount}</td>
-            <td><span class="status-badge ${t.status==='completed'?'active':'inactive'}">${t.status}</span></td>
-            <td style="font-family:monospace;font-size:11px;color:var(--muted);">${t.ref}</td>
+            <td style="font-family:monospace;font-size:12px;color:var(--accent2);">${escapeAdminHtml(t._id || '—')}</td>
+            <td style="font-weight:600;">${escapeAdminHtml(t.user)}</td>
+            <td style="font-size:12px;color:var(--muted);">${escapeAdminHtml(t.phone)}</td>
+            <td style="font-weight:700;color:var(--success);">KSh ${Number(t.amount).toFixed(2)}</td>
+            <td><span class="status-badge ${t.status==='completed'?'active':'inactive'}">${escapeAdminHtml(t.status)}</span></td>
+            <td style="font-family:monospace;font-size:11px;color:var(--muted);">${escapeAdminHtml(t.ref)}</td>
             <td style="font-size:12px;color:var(--muted);">${formatAdminTime(t.time)}</td>
           </tr>
           `).join('')}
@@ -1691,8 +1763,8 @@ function renderAnalytics(revenue) {
           <tbody>
             ${adminState.referrals.map(r => `
             <tr>
-              <td style="font-weight:600;">${r.newUserEmail}</td>
-              <td style="font-family:monospace;color:var(--accent2);">${r.referrerCode}</td>
+              <td style="font-weight:600;">${escapeAdminHtml(r.newUserEmail)}</td>
+              <td style="font-family:monospace;color:var(--accent2);">${escapeAdminHtml(r.referrerCode)}</td>
               <td style="font-size:12px;color:var(--muted);">${r.createdAt?.toDate ? formatAdminTime(r.createdAt.toDate()) : '-'}</td>
             </tr>
             `).join('')}
@@ -1712,16 +1784,16 @@ function renderModal() {
     return `
     <div class="modal-overlay" onclick="adminState.modal=null;render()">
       <div class="modal-card" onclick="event.stopPropagation()">
-        <div class="modal-title">Edit Balance — ${user.name}</div>
+        <div class="modal-title">Edit Balance — ${escapeAdminHtml(user.name)}</div>
         <div class="input-group">
-          <label class="input-label">User Email (Firestore key)</label>
-          <input type="text" class="form-input" id="modal-balance-email" value="${user.email}" placeholder="user@email.com">
+          <label class="input-label">Firebase Auth UID</label>
+          <input type="text" class="form-input" value="${escapeAdminHtml(user.uid || '')}" readonly>
         </div>
         <div class="input-group">
           <label class="input-label">New Balance (KSh)</label>
           <input type="number" class="form-input" id="modal-balance" value="${user.balance}" step="0.01" min="0">
         </div>
-        <div style="font-size:12px;color:var(--muted);margin-top:4px;">Make sure the email matches exactly what the user signed up with.</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px;">Balance records are keyed by Firebase Auth UID.</div>
         <div class="modal-actions">
           <button class="btn-modal btn-cancel" onclick="adminState.modal=null;render()">Cancel</button>
           <button class="btn-modal btn-confirm" onclick="saveBalance(${user.id})">Save Balance</button>
@@ -1736,18 +1808,18 @@ function renderModal() {
     return `
     <div class="modal-overlay" onclick="adminState.modal=null;render()">
       <div class="modal-card" onclick="event.stopPropagation()">
-        <div class="modal-title">Edit User — ${user.name}</div>
+        <div class="modal-title">Edit User — ${escapeAdminHtml(user.name)}</div>
         <div class="input-group">
           <label class="input-label">Full Name</label>
-          <input type="text" class="form-input" id="modal-name" value="${user.name}">
+          <input type="text" class="form-input" id="modal-name" value="${escapeAdminHtml(user.name)}">
         </div>
         <div class="input-group">
           <label class="input-label">Email</label>
-          <input type="email" class="form-input" id="modal-email" value="${user.email}">
+          <input type="email" class="form-input" id="modal-email" value="${escapeAdminHtml(user.email)}">
         </div>
         <div class="input-group">
           <label class="input-label">Phone</label>
-          <input type="tel" class="form-input" id="modal-phone" value="${user.phone}">
+          <input type="tel" class="form-input" id="modal-phone" value="${escapeAdminHtml(user.phone)}">
         </div>
         <div class="modal-actions">
           <button class="btn-modal btn-cancel" onclick="adminState.modal=null;render()">Cancel</button>
@@ -1763,15 +1835,15 @@ function renderModal() {
     return `
     <div class="modal-overlay" onclick="adminState.modal=null;render()">
       <div class="modal-card" onclick="event.stopPropagation()" style="max-width:520px;">
-        <div class="modal-title">Edit Profile — ${p.name}</div>
+        <div class="modal-title">Edit Profile — ${escapeAdminHtml(p.name)}</div>
 
         <div style="display:flex;gap:14px;align-items:center;margin-bottom:8px;">
-          <img id="ep-photo-preview" src="${p.photo}" referrerpolicy="no-referrer"
+          <img id="ep-photo-preview" src="${safeAdminImageUrl(p.photo)}" referrerpolicy="no-referrer"
             style="width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid var(--border);flex-shrink:0;"
             onerror="this.src='https://i.pravatar.cc/300?img=10'">
           <div style="flex:1;">
             <label class="input-label">Photo URL</label>
-            <input type="text" class="form-input" id="ep-photo" value="${p.photo}"
+            <input type="text" class="form-input" id="ep-photo" value="${escapeAdminHtml(p.photo)}"
               oninput="document.getElementById('ep-photo-preview').src=this.value">
           </div>
         </div>
@@ -1788,7 +1860,7 @@ function renderModal() {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
           <div class="input-group">
             <label class="input-label">Name</label>
-            <input type="text" class="form-input" id="ep-name" value="${p.name}">
+            <input type="text" class="form-input" id="ep-name" value="${escapeAdminHtml(p.name)}">
           </div>
           <div class="input-group">
             <label class="input-label">Age</label>
@@ -1796,20 +1868,20 @@ function renderModal() {
           </div>
           <div class="input-group">
             <label class="input-label">City</label>
-            <input type="text" class="form-input" id="ep-city" value="${p.city}">
+            <input type="text" class="form-input" id="ep-city" value="${escapeAdminHtml(p.city)}">
           </div>
           <div class="input-group">
             <label class="input-label">Country</label>
-            <input type="text" class="form-input" id="ep-country" value="${p.country}">
+            <input type="text" class="form-input" id="ep-country" value="${escapeAdminHtml(p.country)}">
           </div>
         </div>
         <div class="input-group" style="margin-top:4px;">
           <label class="input-label">Bio</label>
-          <textarea class="form-input" id="ep-bio" rows="3" style="resize:vertical;">${p.bio}</textarea>
+          <textarea class="form-input" id="ep-bio" rows="3" style="resize:vertical;">${escapeAdminHtml(p.bio)}</textarea>
         </div>
         <div class="input-group">
           <label class="input-label">Interests (comma separated)</label>
-          <input type="text" class="form-input" id="ep-interests" value="${p.interests}">
+          <input type="text" class="form-input" id="ep-interests" value="${escapeAdminHtml(p.interests)}">
         </div>
         <div class="modal-actions">
           <button class="btn-modal btn-cancel" onclick="adminState.modal=null;render()">Cancel</button>
@@ -1827,30 +1899,42 @@ function renderModal() {
 // ============================================================
 // ACTIONS
 // ============================================================
-function doAdminLogin() {
+function escapeAdminHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+}
+
+function safeAdminImageUrl(value) {
   try {
-    const userInput = document.getElementById('admin-user');
+    const url = new URL(String(value || ''), window.location.origin);
+    return ['https:', 'http:'].includes(url.protocol) ? escapeAdminHtml(url.href) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function doAdminLogin() {
+  try {
+    const userInput = document.getElementById('admin-email');
     const passInput = document.getElementById('admin-pass');
     const user = (userInput?.value || '').trim();
     const pass = (passInput?.value || '').trim();
-
-    if (user === ADMIN_CREDS.user && pass === ADMIN_CREDS.pass) {
-      adminState.view = 'dashboard';
-      setupAdminFirestoreListeners();
-      render();
-    } else {
-      showAdminToast('Invalid credentials. Please try again.');
-      render();
-    }
+    if (!user || !pass) throw new Error('Enter your administrator email and password.');
+    await window.CGAdminAuth.signIn(user, pass);
+    adminState.view = 'dashboard';
+    setupAdminFirestoreListeners();
+    render();
   } catch(e) {
-    console.error('Login error:', e);
-    alert('Login error: ' + e.message);
+    showAdminToast(e.message || 'Administrator sign-in failed.');
+    render();
   }
 }
 
 function doAdminLogout() {
   adminUnsubscribers.forEach(u => u());
   adminUnsubscribers = [];
+  window.CGAdminAuth?.signOut().catch(e => showAdminToast('Sign-out failed: ' + e.message));
   adminState.view = 'login';
   render();
 }
@@ -1867,21 +1951,25 @@ function sendAdminReply() {
 
   const conv = adminState.conversations[adminState.activeConv];
   if (!conv) return;
+  if (!conv.userId) {
+    showAdminToast('This conversation has no Firebase uid and must be migrated before replying.');
+    return;
+  }
 
   const newMsg = { role: 'assistant', content: text, time: new Date().toISOString() };
   conv.messages.push(newMsg);
 
   // Write reply to Firestore so the user app picks it up in real-time
   if (window.CGFirestore) {
-    const [userEmail, profileId] = adminState.activeConv.split('_');
-    window.CGFirestore.saveConversation(userEmail, profileId, {
+    window.CGFirestore.saveConversation(conv.userId, conv.profileId, {
+      userId: conv.userId,
       userName: conv.userName,
       userEmail: conv.userEmail,
       profileName: conv.profileName,
       profilePhoto: conv.profilePhoto,
       profileCountry: conv.profileCountry,
       messages: conv.messages
-    }).catch(e => console.log('Firestore write error:', e));
+    }, adminState.activeConv).catch(e => console.log('Firestore write error:', e));
   }
 
   input.value = '';
@@ -1926,6 +2014,42 @@ async function adminApi(path, body) {
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || 'Request failed');
   return data;
+}
+
+async function resolveModerationReport(index) {
+  const report = adminState.reports[index];
+  if (!report) return;
+  try {
+    await window.CGFirestore.resolveReport(report.id);
+    showAdminToast('Report marked resolved.');
+  } catch (error) {
+    showAdminToast('Could not resolve report: ' + error.message);
+  }
+}
+
+async function toggleReportedAccount(index) {
+  const report = adminState.reports[index];
+  if (!report?.targetUid) return;
+  const status = adminState.userStatuses[report.targetUid] === 'suspended' ? 'active' : 'suspended';
+  try {
+    await adminApi('/api/admin-user-status', { uid: report.targetUid, status });
+    adminState.userStatuses[report.targetUid] = status;
+    showAdminToast(status === 'suspended' ? 'Account suspended.' : 'Account restored.');
+    render();
+  } catch (error) {
+    showAdminToast('Could not update account: ' + error.message);
+  }
+}
+
+async function markDeletionReviewed(index) {
+  const request = adminState.deletionRequests[index];
+  if (!request) return;
+  try {
+    await window.CGFirestore.markDeletionRequestReviewed(request.uid);
+    showAdminToast('Deletion request marked reviewed.');
+  } catch (error) {
+    showAdminToast('Could not update deletion request: ' + error.message);
+  }
 }
 
 async function approveWithdrawal(index) {
@@ -1978,27 +2102,6 @@ async function revokeAccess(userId) {
     showAdminToast('Error: ' + error.message);
   }
   render();
-}
-
-function deleteUser(userId) {
-  const user = adminState.users.find(u=>u.id===userId);
-  if (!user) return;
-
-  if (!confirm(`Delete ${user.name} (${user.email})? This permanently erases their conversations, balance, unlock status and any pending requests. This cannot be undone.`)) {
-    return;
-  }
-
-  if (window.CGFirestore && user.email) {
-    window.CGFirestore.deleteUserAccount(user.email)
-      .then(() => {
-        adminState.users = adminState.users.filter(u=>u.id!==userId);
-        delete adminState.unlockedUsers[user.email];
-        delete adminState.userStatuses[user.email];
-        showAdminToast(`🗑 Deleted ${user.name}'s account data`);
-        render();
-      })
-      .catch(e => showAdminToast('Error deleting account: ' + e.message));
-  }
 }
 
 async function saveBalance(userId) {
@@ -2176,7 +2279,7 @@ function setupAdminFirestoreListeners() {
           email: conv.userEmail,
           phone: 'N/A',
           joined: new Date().toLocaleDateString(),
-          status: adminState.userStatuses[conv.userEmail] === 'suspended' ? 'inactive' : 'active',
+          status: adminState.userStatuses[conv.userId] === 'suspended' ? 'inactive' : 'active',
           balance: 0,
           msgCount: msgCount,
           unlockedCount: 0,
@@ -2192,13 +2295,6 @@ function setupAdminFirestoreListeners() {
   });
   adminUnsubscribers.push(unsubConvs);
 
-  // Pending unlocks — real-time
-  const unsubPending = window.CGFirestore.listenPendingUnlocks((items) => {
-    adminState.pendingUnlocks = items;
-    render();
-  });
-  adminUnsubscribers.push(unsubPending);
-
   // Unlocked users — real-time
   const unsubUnlocked = window.CGFirestore.listenAllUnlocked((unlocked) => {
     adminState.unlockedUsers = unlocked;
@@ -2210,11 +2306,23 @@ function setupAdminFirestoreListeners() {
   const unsubStatuses = window.CGFirestore.listenAllUserStatus((statuses) => {
     adminState.userStatuses = statuses;
     adminState.users.forEach(u => {
-      u.status = statuses[u.email] === 'suspended' ? 'inactive' : 'active';
+      u.status = statuses[u.uid] === 'suspended' ? 'inactive' : 'active';
     });
     render();
   });
   adminUnsubscribers.push(unsubStatuses);
+
+  const unsubReports = window.CGFirestore.listenReports((reports) => {
+    adminState.reports = reports;
+    render();
+  });
+  adminUnsubscribers.push(unsubReports);
+
+  const unsubDeletionRequests = window.CGFirestore.listenAccountDeletionRequests((requests) => {
+    adminState.deletionRequests = requests;
+    render();
+  });
+  adminUnsubscribers.push(unsubDeletionRequests);
 
   // Pending withdrawals — real-time
   const unsubWithdrawals = window.CGFirestore.listenPendingWithdrawals((items) => {
@@ -2273,7 +2381,7 @@ try {
   document.getElementById('admin-app').innerHTML = `
     <div style="padding:40px;color:#f87171;font-family:monospace;">
       <h2>⚠️ Initialization Error</h2>
-      <p>${e.message}</p>
+      <p>${escapeAdminHtml(e.message)}</p>
       <p style="color:#999;margin-top:10px;">Try refreshing the page. If this persists, contact support.</p>
     </div>
   `;

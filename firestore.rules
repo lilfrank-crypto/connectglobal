@@ -4,6 +4,18 @@ service cloud.firestore {
     function signedIn() { return request.auth != null; }
     function isAdmin() { return signedIn() && request.auth.token.admin == true; }
     function isOwnUid(uid) { return signedIn() && request.auth.uid == uid; }
+    function accountIsActive(uid) {
+      return !exists(/databases/$(database)/documents/userStatus/$(uid))
+        || get(/databases/$(database)/documents/userStatus/$(uid)).data.status != 'suspended';
+    }
+    function ageConfirmed(uid) {
+      return exists(/databases/$(database)/documents/userAccounts/$(uid))
+        && get(/databases/$(database)/documents/userAccounts/$(uid)).data.ageConfirmed == true
+        && get(/databases/$(database)/documents/userAccounts/$(uid)).data.ageConfirmedAt is timestamp;
+    }
+    function noBlock(uid, profileId) {
+      return !exists(/databases/$(database)/documents/blocks/$(uid + '_' + string(profileId)));
+    }
 
     match /unlockedUsers/{uid} {
       allow read: if isOwnUid(uid) || isAdmin();
@@ -38,11 +50,101 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /userAccounts/{uid} {
+      allow read: if isOwnUid(uid) || isAdmin();
+      allow create: if isOwnUid(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.ageConfirmed == true
+        && request.resource.data.ageConfirmedAt == request.time
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'name', 'ageConfirmed', 'ageConfirmedAt', 'createdAt'
+        ]);
+      allow update: if isOwnUid(uid)
+        && accountIsActive(uid)
+        && (
+          (request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['fictionalNoticeAcknowledgedAt'])
+            && request.resource.data.fictionalNoticeAcknowledgedAt == request.time)
+          || (request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['ageConfirmed', 'ageConfirmedAt'])
+            && request.resource.data.ageConfirmed == true
+            && request.resource.data.ageConfirmedAt == request.time)
+        );
+      allow delete: if false;
+    }
+
+    match /blocks/{blockId} {
+      allow read: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if signedIn()
+        && accountIsActive(request.auth.uid)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.profileId is int
+        && blockId == request.auth.uid + '_' + string(request.resource.data.profileId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(['ownerUid', 'profileId', 'createdAt']);
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow update: if false;
+    }
+
+    match /reports/{reportId} {
+      allow create: if signedIn()
+        && accountIsActive(request.auth.uid)
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.reason in [
+          'harassment', 'scam_or_fraud', 'impersonation', 'sexual_content',
+          'underage', 'threats', 'other'
+        ]
+        && request.resource.data.keys().hasOnly([
+          'reporterUid', 'reporterName', 'targetUid', 'profileId', 'profileName',
+          'messageId', 'messageText', 'reason', 'details', 'status', 'createdAt'
+        ]);
+      allow read: if isAdmin() || (signedIn() && resource.data.reporterUid == request.auth.uid);
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'resolvedAt', 'moderationNote'])
+        && request.resource.data.status in ['open', 'resolved'];
+      allow delete: if false;
+    }
+
+    match /accountDeletionRequests/{uid} {
+      allow read: if isOwnUid(uid) || isAdmin();
+      allow create, delete: if false;
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'updatedAt', 'moderationNote'])
+        && request.resource.data.status in ['reviewed', 'completed'];
+    }
+
     match /conversations/{conversationId} {
-      allow read: if signedIn();
-      allow create, update: if signedIn()
-        && (request.resource.data.userId == request.auth.uid
-          || request.resource.data.userEmail == request.auth.token.email);
+      allow read: if isAdmin() || (signedIn()
+        && (resource.data.userId == request.auth.uid
+          || resource.data.userEmail == request.auth.token.email));
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && ageConfirmed(request.auth.uid)
+        && accountIsActive(request.auth.uid)
+        && noBlock(request.auth.uid, request.resource.data.profileId)
+        && request.resource.data.messages.size() == 1
+        && request.resource.data.messages[0].role == 'user';
+      allow update: if isAdmin()
+        && ageConfirmed(resource.data.userId)
+        && accountIsActive(resource.data.userId)
+        && noBlock(resource.data.userId, resource.data.profileId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'updatedAt'])
+        && request.resource.data.messages.size() == resource.data.messages.size() + 1
+        && request.resource.data.messages[resource.data.messages.size()].role == 'assistant'
+        || signedIn()
+        && resource.data.userId == request.auth.uid
+        && ageConfirmed(request.auth.uid)
+        && accountIsActive(request.auth.uid)
+        && noBlock(request.auth.uid, resource.data.profileId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.profileId == resource.data.profileId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'updatedAt'])
+        && request.resource.data.messages.size() == resource.data.messages.size() + 1
+        && request.resource.data.messages[resource.data.messages.size()].role == 'user';
       allow delete: if isAdmin();
     }
 
@@ -57,16 +159,20 @@ service cloud.firestore {
     }
 
     match /transactions/{transactionId} {
-      allow read: if signedIn();
+      allow read: if isAdmin();
       allow write: if false;
     }
 
-    match /referrals/{id} {
-      allow read, write: if signedIn();
+    match /referrals/{uid} {
+      allow read: if isAdmin() || (signedIn()
+        && (resource.data.newUserUid == request.auth.uid
+          || resource.data.referrerUid == request.auth.uid));
+      allow create, update, delete: if false;
     }
 
     match /referralCodes/{code} {
-      allow read, write: if signedIn();
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /{document=**} {

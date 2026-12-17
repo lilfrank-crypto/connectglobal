@@ -390,19 +390,7 @@
     border: 1px solid rgba(124,58,237,0.2);
   }
 
-  .verified-badge {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    background: rgba(16,185,129,0.9);
-    border-radius: 100px;
-    padding: 3px 7px;
-    font-size: 10px;
-    font-weight: 600;
-    color: white;
-    backdrop-filter: blur(4px);
-    white-space: nowrap;
-  }
+  .profile-demo-label { color: #fbbf24; font-size: 11px; font-weight: 700; margin: 3px 0 6px; }
 
   /* MODAL */
   .modal-overlay {
@@ -1097,12 +1085,12 @@
   import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
   import {
     getFirestore, collection, doc, setDoc, getDoc, getDocs,
-    onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc, increment
+    onSnapshot, query, where, orderBy, serverTimestamp, deleteDoc, updateDoc
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
   import {
     getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
     signOut, onAuthStateChanged, GoogleAuthProvider, signInWithPopup,
-    updateProfile, sendPasswordResetEmail
+    updateProfile, sendPasswordResetEmail, getAdditionalUserInfo
   } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 
   const firebaseConfig = {
@@ -1161,7 +1149,8 @@
         name: cred.user.displayName || cred.user.email.split('@')[0],
         email: cred.user.email,
         uid: cred.user.uid,
-        photoURL: cred.user.photoURL
+        photoURL: cred.user.photoURL,
+        isNewUser: getAdditionalUserInfo(cred)?.isNewUser || false
       };
     },
 
@@ -1196,21 +1185,22 @@
   window.CGFirestore = {
     db,
 
-    // Save/update a conversation document: conversations/{userEmail}_{profileId}
-    async saveConversation(userEmail, profileId, data) {
-      const id = userEmail + '_' + profileId;
+    // New conversations are keyed by Firebase uid; existing document IDs are retained for compatibility.
+    async saveConversation(uid, profileId, data, existingId = null) {
+      const id = existingId || `${uid}_${profileId}`;
       await setDoc(doc(db, 'conversations', id), {
         ...data,
-        userEmail,
-        userId: data.userId || null,
+        userId: uid,
+        userEmail: data.userEmail,
         profileId: Number(profileId),
         updatedAt: serverTimestamp()
       }, { merge: true });
+      return id;
     },
 
     // Listen to a single conversation in real-time
-    listenConversation(userEmail, profileId, callback) {
-      const id = userEmail + '_' + profileId;
+    listenConversation(uid, profileId, callback) {
+      const id = `${uid}_${profileId}`;
       return onSnap(doc(db, 'conversations', id), (snap) => {
         callback(snap.exists() ? snap.data() : null);
       });
@@ -1225,12 +1215,12 @@
       });
     },
 
-    // Listen to ALL conversations belonging to one user (for app.html Messages tab)
-    listenUserConversations(userEmail, callback) {
-      const q = query(collection(db, 'conversations'), where('userEmail', '==', userEmail));
+    // Listen to all conversations owned by one Firebase uid.
+    listenUserConversations(uid, callback) {
+      const q = query(collection(db, 'conversations'), where('userId', '==', uid));
       return onSnap(q, (snap) => {
         const convs = {};
-        snap.forEach(d => { convs[d.data().profileId] = d.data(); });
+        snap.forEach(d => { convs[d.data().profileId] = { ...d.data(), _documentId: d.id }; });
         callback(convs);
       });
     },
@@ -1256,6 +1246,72 @@
       });
     },
 
+    async saveAgeConfirmation(user) {
+      const ref = doc(db, 'userAccounts', user.uid);
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        await updateDoc(ref, {
+          ageConfirmed: true,
+          ageConfirmedAt: serverTimestamp()
+        });
+      } else {
+        await setDoc(ref, {
+          uid: user.uid,
+          email: user.email,
+          name: user.name,
+          ageConfirmed: true,
+          ageConfirmedAt: serverTimestamp(),
+          createdAt: serverTimestamp()
+        });
+      }
+    },
+
+    listenUserAccount(uid, callback) {
+      return onSnap(doc(db, 'userAccounts', uid), (snap) => callback(snap.exists() ? snap.data() : null));
+    },
+
+    listenAccountDeletionRequest(uid, callback) {
+      return onSnap(doc(db, 'accountDeletionRequests', uid), (snap) => callback(snap.exists() ? snap.data() : null));
+    },
+
+    async acknowledgeFictionNotice(uid) {
+      await setDoc(doc(db, 'userAccounts', uid), {
+        fictionalNoticeAcknowledgedAt: serverTimestamp()
+      }, { merge: true });
+    },
+
+    listenMyBlocks(uid, callback) {
+      const q = query(collection(db, 'blocks'), where('ownerUid', '==', uid));
+      return onSnap(q, (snap) => callback(snap.docs.map(d => d.data().profileId)));
+    },
+
+    async blockProfile(uid, profileId) {
+      await setDoc(doc(db, 'blocks', `${uid}_${profileId}`), {
+        ownerUid: uid,
+        profileId: Number(profileId),
+        createdAt: serverTimestamp()
+      });
+    },
+
+    async unblockProfile(uid, profileId) {
+      await deleteDoc(doc(db, 'blocks', `${uid}_${profileId}`));
+    },
+
+    async createReport(report) {
+      const ref = doc(collection(db, 'reports'));
+      await setDoc(ref, { ...report, status: 'open', createdAt: serverTimestamp() });
+    },
+
+    async requestAccountDeletion(idToken) {
+      const response = await fetch('/api/account-deletion-request', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not submit deletion request');
+      return data;
+    },
+
     listenAllUnlocked(callback) {
       return onSnap(collection(db, 'unlockedUsers'), (snap) => {
         const result = {};
@@ -1264,7 +1320,7 @@
       });
     },
 
-    // Account status: userStatus/{userEmail} -> { status: 'active' | 'suspended' }
+    // Account status: userStatus/{uid} -> { status: 'active' | 'suspended' }
     listenUserStatus(uid, callback) {
       return onSnap(doc(db, 'userStatus', uid), (snap) => {
         callback(snap.exists() ? snap.data().status : 'active');
@@ -1306,70 +1362,18 @@
       return edits;
     },
 
-    // Transactions log
-    async addTransaction(data) {
-      const id = 'TXN_' + Date.now();
-      await setDoc(doc(db, 'transactions', id), {
-        ...data,
-        createdAt: serverTimestamp()
-      });
+    async registerReferralCode() {
+      return sendReferralRequest({ action: 'register' });
     },
 
-    listenTransactions(callback) {
-      return onSnap(collection(db, 'transactions'), (snap) => {
-        const items = [];
-        snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
-        callback(items);
-      });
-    },
-
-    // Map a user's referral code to their email so it can be looked up when someone else uses their link
-    async registerReferralCode(code, email) {
-      if (!code || !email) return;
-      await setDoc(doc(db, 'referralCodes', code), { email }, { merge: true });
-    },
-
-    // Referral tracking + reward: referrals/{newUserEmail} -> { referrerCode, referrerEmail, newUserEmail, bonusCredited, createdAt }
-    // Credits KSh 10 to both the referrer and the new user, exactly once per new signup.
-    async recordReferral(referrerCode, newUserEmail) {
-      const refDocRef = doc(db, 'referrals', newUserEmail);
-      const existing = await getDoc(refDocRef);
-      if (existing.exists()) return; // already processed — never double-credit
-
-      const codeSnap = await getDoc(doc(db, 'referralCodes', referrerCode));
-      const referrerEmail = codeSnap.exists() ? codeSnap.data().email : null;
-
-      let bonusCredited = false;
-      if (referrerEmail && referrerEmail !== newUserEmail) {
-        await Promise.all([
-          setDoc(doc(db, 'userBalances', referrerEmail), { balance: increment(10), updatedAt: serverTimestamp() }, { merge: true }),
-          setDoc(doc(db, 'userBalances', newUserEmail), { balance: increment(10), updatedAt: serverTimestamp() }, { merge: true })
-        ]);
-        bonusCredited = true;
-      }
-
-      await setDoc(refDocRef, {
-        referrerCode,
-        referrerEmail: referrerEmail || null,
-        newUserEmail,
-        bonusCredited,
-        createdAt: serverTimestamp()
-      });
-
-      return bonusCredited;
-    },
-
-    listenReferrals(callback) {
-      return onSnap(collection(db, 'referrals'), (snap) => {
-        const items = [];
-        snap.forEach(d => items.push({ _id: d.id, ...d.data() }));
-        callback(items);
-      });
+    async recordReferral(referrerCode) {
+      const result = await sendReferralRequest({ action: 'claim', referrerCode });
+      return result.bonusCredited === true;
     },
 
     // Live stats for a single user's own referrals: how many successful referrals + KSh earned from them
-    listenMyReferralStats(userEmail, callback) {
-      const q = query(collection(db, 'referrals'), where('referrerEmail', '==', userEmail));
+    listenMyReferralStats(uid, callback) {
+      const q = query(collection(db, 'referrals'), where('referrerUid', '==', uid));
       return onSnap(q, (snap) => {
         let count = 0;
         snap.forEach(d => { if (d.data().bonusCredited) count++; });
@@ -1384,6 +1388,19 @@
     }
   };
 
+  async function sendReferralRequest(body) {
+    if (!auth.currentUser) throw new Error('Sign-in is required to manage referrals.');
+    const token = await auth.currentUser.getIdToken();
+    const response = await fetch('/api/referrals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Referral request failed');
+    return data;
+  }
+
   // Signal that Firebase is ready
   window.dispatchEvent(new Event('cgFirebaseReady'));
 </script>
@@ -1393,57 +1410,57 @@
 // DATA STORE
 // ============================================================
 const PROFILES = [
-  { id:1, name:"Sophia Laurent", age:27, country:"France", city:"Paris", photo:"https://i.pravatar.cc/400?img=1", online:true, verified:true, bio:"Art curator by day, midnight baker by night 🥐 Passionate about contemporary art, French cinema, and weekend getaways to Provence. Looking to connect with curious souls from around the world!", interests:["Art","Cinema","Baking","Travel","Wine"], height:"5'6\"", work:"Art Curator", followers:2841, following:312, posts:89 },
-  { id:2, name:"Aiko Tanaka", age:24, country:"Japan", city:"Tokyo", photo:"https://i.pravatar.cc/400?img=2", online:true, verified:true, bio:"Software engineer who loves matcha lattes ☕ When I'm not coding, you'll find me exploring Tokyo's hidden ramen spots or practicing kendo. Huge anime fan and aspiring manga artist!", interests:["Tech","Anime","Kendo","Ramen","Manga"], height:"5'2\"", work:"Software Engineer", followers:5120, following:489, posts:156 },
-  { id:3, name:"Isabella Romano", age:29, country:"Italy", city:"Milan", photo:"https://i.pravatar.cc/400?img=3", online:false, verified:true, bio:"Fashion designer with a love for vintage Vespa rides 🛵 Milan born and raised. My life revolves around runway shows, aperitivo hour, and weekend trips to Lake Como. Let's share stories!", interests:["Fashion","Design","Travel","Food","Art"], height:"5'7\"", work:"Fashion Designer", followers:8934, following:671, posts:234 },
-  { id:4, name:"Amara Diallo", age:26, country:"Senegal", city:"Dakar", photo:"https://i.pravatar.cc/400?img=4", online:true, verified:true, bio:"Journalist and storyteller 📝 Dakar is my muse. I write about African culture, music, and the untold stories of our generation. Also obsessed with Thiéboudienne and good debate!", interests:["Journalism","Music","Culture","Football","Writing"], height:"5'8\"", work:"Journalist", followers:3456, following:234, posts:112 },
-  { id:5, name:"Emma Johansson", age:25, country:"Sweden", city:"Stockholm", photo:"https://i.pravatar.cc/400?img=5", online:true, verified:false, bio:"Environmental scientist who hikes every weekend 🏔️ Stockholm's nature is my playground. I'm passionate about sustainability, Nordic design, and very serious about my fika breaks!", interests:["Environment","Hiking","Design","Yoga","Cooking"], height:"5'9\"", work:"Environmental Scientist", followers:1876, following:445, posts:67 },
-  { id:6, name:"Zara Ahmed", age:28, country:"UAE", city:"Dubai", photo:"https://i.pravatar.cc/400?img=6", online:true, verified:true, bio:"Architect designing the future of Dubai 🏗️ My days are blueprints and my evenings are rooftop views over the skyline. Love photography, oud music, and finding the best Shawarma spots!", interests:["Architecture","Photography","Music","Travel","Food"], height:"5'5\"", work:"Architect", followers:6723, following:891, posts:178 },
-  { id:7, name:"Yuna Park", age:23, country:"South Korea", city:"Seoul", photo:"https://i.pravatar.cc/400?img=7", online:true, verified:true, bio:"K-pop dancer and dance academy instructor 💃 Seoul nights are electric! Training 6 days a week but always making time for street food tours in Gwangjang market. Life's short, dance more!", interests:["Dancing","K-pop","Food","Travel","Fitness"], height:"5'4\"", work:"Dance Instructor", followers:12400, following:567, posts:423 },
-  { id:8, name:"Camila Reyes", age:31, country:"Colombia", city:"Medellín", photo:"https://i.pravatar.cc/400?img=8", online:false, verified:true, bio:"Entrepreneur and coffee farmer's daughter ☕ Medellín transformed beautifully, and so have I. Running my own eco-tourism startup. Salsa is non-negotiable. Adventure is my love language!", interests:["Business","Salsa","Coffee","Travel","Nature"], height:"5'6\"", work:"Entrepreneur", followers:4521, following:789, posts:145 },
-  { id:9, name:"Priya Sharma", age:26, country:"India", city:"Mumbai", photo:"https://i.pravatar.cc/400?img=9", online:true, verified:true, bio:"Bollywood choreographer who moonlights as a chef 🎬 Between film sets and cooking experiments, I'm always chasing the next adventure. Music is my first language, Hindustani classical!", interests:["Dance","Bollywood","Cooking","Music","Yoga"], height:"5'4\"", work:"Choreographer", followers:9876, following:432, posts:312 },
-  { id:10, name:"Laila Hassan", age:27, country:"Egypt", city:"Cairo", photo:"https://i.pravatar.cc/400?img=10", online:true, verified:true, bio:"Egyptologist and history podcast host 🏛️ I spend my days at the Cairo Museum and my evenings recording history stories. Obsessed with telling the world about ancient wonders!", interests:["History","Podcasting","Travel","Books","Photography"], height:"5'5\"", work:"Egyptologist", followers:7234, following:345, posts:198 },
-  { id:11, name:"Mei Lin", age:25, country:"China", city:"Shanghai", photo:"https://i.pravatar.cc/400?img=11", online:false, verified:true, bio:"Digital artist and gaming enthusiast 🎮 Shanghai's art scene is booming and I'm here for it! Creating digital art, streaming on Bilibili, and finding the best Xiaolongbao joints!", interests:["Art","Gaming","Tech","Food","Photography"], height:"5'3\"", work:"Digital Artist", followers:15000, following:892, posts:567 },
-  { id:12, name:"Elena Popescu", age:29, country:"Romania", city:"Bucharest", photo:"https://i.pravatar.cc/400?img=12", online:true, verified:false, bio:"Travel photographer who's visited 62 countries 📸 Currently based in Bucharest but rarely home! My camera is my passport. Looking for travel buddies and fellow adventurers!", interests:["Photography","Travel","Adventure","Culture","Writing"], height:"5'7\"", work:"Photographer", followers:23100, following:1200, posts:891 },
-  { id:13, name:"Nadia Okonkwo", age:28, country:"Nigeria", city:"Lagos", photo:"https://i.pravatar.cc/400?img=13", online:true, verified:true, bio:"Investment banker who writes Afrobeats lyrics on the side 🎵 Lagos never sleeps, neither do I! By day I move markets, by night I move dance floors. Jollof rice debates welcome!", interests:["Finance","Music","Dance","Fashion","Food"], height:"5'8\"", work:"Investment Banker", followers:4800, following:567, posts:134 },
-  { id:14, name:"Hana Muller", age:24, country:"Germany", city:"Berlin", photo:"https://i.pravatar.cc/400?img=14", online:true, verified:true, bio:"Electronic music producer and yoga teacher 🎧 Berlin's underground scene is my home. Studio by night, yoga mat by morning. Minimal techno, green smoothies, and late sunsets!", interests:["Music","Yoga","DJing","Travel","Meditation"], height:"5'6\"", work:"Music Producer", followers:8900, following:678, posts:245 },
-  { id:15, name:"Valeria Moreau", age:30, country:"Brazil", city:"São Paulo", photo:"https://i.pravatar.cc/400?img=15", online:false, verified:true, bio:"Marine biologist protecting the Amazon 🌊 São Paulo girl but oceans are my real home. Diving, conservation advocacy, and making sure my açaí bowl is perfect every morning!", interests:["Marine Biology","Diving","Nature","Fitness","Cooking"], height:"5'5\"", work:"Marine Biologist", followers:6700, following:423, posts:189 },
-  { id:16, name:"Oksana Kovalenko", age:27, country:"Ukraine", city:"Kyiv", photo:"https://i.pravatar.cc/400?img=16", online:true, verified:true, bio:"Ballet dancer and pastry chef-in-training 🩰 Kyiv's culture runs deep in my bones. On stage I'm a swan, in the kitchen I'm a disaster. I wouldn't have it any other way!", interests:["Ballet","Cooking","Art","Literature","Fashion"], height:"5'8\"", work:"Ballerina", followers:11200, following:389, posts:278 },
-  { id:17, name:"Fatima Al-Rashidi", age:26, country:"Morocco", city:"Marrakech", photo:"https://i.pravatar.cc/400?img=17", online:true, verified:true, bio:"Perfumer crafting the scents of Marrakech 🌹 My family has made traditional attar for five generations. Science meets art in my lab. Also an avid ceramicist and souk explorer!", interests:["Perfumery","Ceramics","Art","Culture","Travel"], height:"5'4\"", work:"Perfumer", followers:3400, following:278, posts:112 },
-  { id:18, name:"Akira Sato", age:28, country:"Japan", city:"Osaka", photo:"https://i.pravatar.cc/400?img=18", online:false, verified:true, bio:"Sushi chef turned YouTuber 🍣 Osaka's food culture is the greatest on Earth — fight me. I make tutorials on traditional Japanese cooking. Also secretly great at karaoke!", interests:["Cooking","YouTube","Gaming","Anime","Football"], height:"5'9\"", work:"Chef / Content Creator", followers:45000, following:234, posts:567 },
-  { id:19, name:"Ingrid Svensson", age:25, country:"Norway", city:"Oslo", photo:"https://i.pravatar.cc/400?img=19", online:true, verified:false, bio:"Olympic swimmer and marine conservationist 🏊 The Norwegian fjords shaped me. Training for the next games while also fighting to keep our oceans clean. Coffee is fuel, water is life!", interests:["Swimming","Conservation","Fitness","Nature","Travel"], height:"5'10\"", work:"Professional Athlete", followers:34000, following:567, posts:234 },
-  { id:20, name:"Mia Kowalski", age:27, country:"Poland", city:"Warsaw", photo:"https://i.pravatar.cc/400?img=20", online:true, verified:true, bio:"Game developer by day, LARP organizer by weekend ⚔️ Warsaw's gaming scene is my kingdom. Building the next indie hit and organizing the biggest medieval LARP in Eastern Europe!", interests:["Gaming","LARP","Tech","Fantasy","History"], height:"5'5\"", work:"Game Developer", followers:7800, following:890, posts:345 },
-  { id:21, name:"Ayasha Bright Cloud", age:29, country:"Canada", city:"Vancouver", photo:"https://i.pravatar.cc/400?img=21", online:true, verified:true, bio:"Indigenous rights lawyer and pow-wow dancer 🦅 Vancouver's mountains inspire my advocacy. Fighting for Indigenous communities in court, honoring ancestors on the dance floor!", interests:["Law","Culture","Dancing","Nature","Activism"], height:"5'7\"", work:"Lawyer", followers:9200, following:445, posts:201 },
-  { id:22, name:"Rania Mansour", age:26, country:"Lebanon", city:"Beirut", photo:"https://i.pravatar.cc/400?img=22", online:true, verified:true, bio:"Architect rebuilding Beirut one blueprint at a time 🏛️ My city is resilient, and so am I. Architecture, street art, and hummus debates fuel my days. Beirut will rise again!", interests:["Architecture","Art","Travel","Music","Food"], height:"5'5\"", work:"Architect", followers:5600, following:678, posts:167 },
-  { id:23, name:"Chiara Esposito", age:24, country:"Italy", city:"Naples", photo:"https://i.pravatar.cc/400?img=23", online:false, verified:false, bio:"Neapolitan pizza chef and world pizza champion 🍕 Yes, I have won awards for making the world's best Margherita. No, I won't share the secret recipe. Vesuvio view is mandatory!", interests:["Cooking","Food","History","Football","Travel"], height:"5'4\"", work:"Executive Chef", followers:18700, following:345, posts:456 },
-  { id:24, name:"Leila Ahmadi", age:28, country:"Iran", city:"Tehran", photo:"https://i.pravatar.cc/400?img=24", online:true, verified:true, bio:"Poet and calligraphy artist 🖋️ Persian poetry runs in my veins. Rumi is my daily companion. Creating art that bridges the ancient and modern. Tea ceremonies are sacred!", interests:["Poetry","Calligraphy","Art","Literature","Music"], height:"5'5\"", work:"Artist & Poet", followers:12400, following:567, posts:289 },
-  { id:25, name:"Sana Kovács", age:26, country:"Hungary", city:"Budapest", photo:"https://i.pravatar.cc/400?img=25", online:true, verified:true, bio:"Thermal spa architect and folk music enthusiast 🎵 Budapest is the most underrated city in Europe! Designing sustainable spas by day, playing the hurdy-gurdy by night. Yes, really!", interests:["Architecture","Folk Music","Spas","History","Travel"], height:"5'6\"", work:"Architect", followers:3200, following:456, posts:123 },
-  { id:26, name:"Daniela Cruz", age:30, country:"Mexico", city:"Mexico City", photo:"https://i.pravatar.cc/400?img=26", online:true, verified:true, bio:"Muralist and Frida Kahlo scholar 🎨 CDMX's street art scene wouldn't be the same without me (I'm kidding, mostly). Creating large-scale murals and teaching art history at UNAM!", interests:["Mural Art","History","Teaching","Food","Photography"], height:"5'3\"", work:"Artist / Academic", followers:8900, following:567, posts:234 },
-  { id:27, name:"Keiko Watanabe", age:32, country:"Japan", city:"Kyoto", photo:"https://i.pravatar.cc/400?img=27", online:false, verified:true, bio:"Tea ceremony master and ikebana teacher 🍵 Kyoto's seasons guide my practice. Over 15 years studying the way of tea. Finding beauty in stillness, wabi-sabi in everyday moments!", interests:["Tea Ceremony","Ikebana","Meditation","Nature","Traditional Arts"], height:"5'3\"", work:"Tea Master / Teacher", followers:7800, following:234, posts:345 },
-  { id:28, name:"Ana Lima", age:24, country:"Brazil", city:"Rio de Janeiro", photo:"https://i.pravatar.cc/400?img=28", online:true, verified:true, bio:"Capoeira athlete and samba queen 💃 Copacabana sunrise is my alarm clock. Training capoeira 5 hours a day, samba school three nights a week. Carnaval is literally my Super Bowl!", interests:["Capoeira","Samba","Beach","Fitness","Music"], height:"5'7\"", work:"Martial Arts Athlete", followers:21000, following:890, posts:678 },
-  { id:29, name:"Yuki Nakamura", age:25, country:"Japan", city:"Sapporo", photo:"https://i.pravatar.cc/400?img=29", online:true, verified:false, bio:"Ski instructor and ramen connoisseur 🎿 Hokkaido powder snow is the best in the world — that's a fact. Teaching skiing all winter, traveling all summer. Miso ramen is my religion!", interests:["Skiing","Travel","Food","Photography","Music"], height:"5'10\"", work:"Ski Instructor", followers:4500, following:678, posts:167 },
-  { id:30, name:"Asel Nurlanovna", age:27, country:"Kazakhstan", city:"Almaty", photo:"https://i.pravatar.cc/400?img=30", online:true, verified:true, bio:"Programmer and traditional horse rider 🐎 Almaty is the most stunning city with mountains as backdrop. Coding in Go, riding on weekends. Ancient Silk Road meets Silicon Valley!", interests:["Programming","Horse Riding","Nature","Tech","History"], height:"5'6\"", work:"Backend Developer", followers:3100, following:345, posts:89 },
-  { id:31, name:"Marta Fernandez", age:29, country:"Spain", city:"Barcelona", photo:"https://i.pravatar.cc/400?img=31", online:false, verified:true, bio:"Flamenco dancer and architect of feeling ❤️‍🔥 Barcelona pulses in my blood. Gaudi is my muse, flamenco is my soul. Performing worldwide but always returning to my Mediterranean home!", interests:["Flamenco","Architecture","Art","Travel","Food"], height:"5'6\"", work:"Dancer & Teacher", followers:13400, following:456, posts:389 },
-  { id:32, name:"Nina Osei", age:25, country:"Ghana", city:"Accra", photo:"https://i.pravatar.cc/400?img=32", online:true, verified:true, bio:"Fashion photographer capturing Accra's style revolution 📸 Ghana's fashion scene is having its moment and I'm documenting every bit of it. Black excellence in every frame!", interests:["Photography","Fashion","Culture","Travel","Music"], height:"5'7\"", work:"Fashion Photographer", followers:16800, following:789, posts:567 },
-  { id:33, name:"Astrid Berg", age:28, country:"Finland", city:"Helsinki", photo:"https://i.pravatar.cc/400?img=33", online:true, verified:false, bio:"UX designer and wild berry picker 🫐 Helsinki summers are magical and I spend them barefoot in the forest. Designing apps that feel human, sauna hopping, and eating too much lingonberry jam!", interests:["Design","Nature","UX","Coding","Hiking"], height:"5'7\"", work:"UX Designer", followers:5600, following:567, posts:178 },
-  { id:34, name:"Bianca Torres", age:27, country:"Portugal", city:"Lisbon", photo:"https://i.pravatar.cc/400?img=34", online:true, verified:true, bio:"Fado singer and maritime historian 🎶 Lisbon's saudade lives inside me. Singing fado in the Alfama district, researching Portugal's Age of Discovery. The sea calls to all of us!", interests:["Fado","Music","History","Travel","Ocean"], height:"5'5\"", work:"Singer / Historian", followers:9800, following:423, posts:234 },
-  { id:35, name:"Dara Kim", age:24, country:"South Korea", city:"Busan", photo:"https://i.pravatar.cc/400?img=35", online:true, verified:true, bio:"Marine biologist and BTS-level karaoke enthusiast 🌊 Busan's ocean is my lab. Studying coral reef recovery while belting out K-pop every Friday night. Best of both worlds!", interests:["Marine Biology","Karaoke","K-pop","Beach","Science"], height:"5'4\"", work:"Marine Biologist", followers:7200, following:567, posts:198 },
-  { id:36, name:"Catalina Ionescu", age:30, country:"Romania", city:"Cluj", photo:"https://i.pravatar.cc/400?img=36", online:false, verified:true, bio:"Data scientist and medieval castle explorer 🏰 Transylvania is home. Finding patterns in data, finding history in ruins. Cluj's tech scene is booming — I'm here for every byte!", interests:["Data Science","History","Travel","Music","Coding"], height:"5'6\"", work:"Data Scientist", followers:4100, following:345, posts:145 },
-  { id:37, name:"Alinta Watson", age:26, country:"Australia", city:"Sydney", photo:"https://i.pravatar.cc/400?img=37", online:true, verified:true, bio:"Surf instructor and marine conservationist 🏄 Bondi Beach is my office. Teaching people to catch waves while fighting to keep our oceans plastic-free. Vegemite is an acquired taste!", interests:["Surfing","Conservation","Nature","Fitness","Travel"], height:"5'6\"", work:"Surf Instructor", followers:18200, following:789, posts:456 },
-  { id:38, name:"Yara El-Sayed", age:28, country:"Egypt", city:"Alexandria", photo:"https://i.pravatar.cc/400?img=38", online:true, verified:true, bio:"Classical pianist and Mediterranean soul 🎹 Alexandria sits between the sea and history. Performing Beethoven and Fairuz with equal passion. The Great Library lives in my heart!", interests:["Piano","Music","History","Art","Literature"], height:"5'5\"", work:"Concert Pianist", followers:8900, following:345, posts:267 },
-  { id:39, name:"Petra Novak", age:25, country:"Czech Republic", city:"Prague", photo:"https://i.pravatar.cc/400?img=39", online:true, verified:false, bio:"Quantum physics PhD student and beer sommelier 🍺 Prague's genius is in its bridges and breweries! Studying quantum entanglement by day, rating craft beers by evening. Bohemian by choice!", interests:["Physics","Beer","History","Music","Cycling"], height:"5'6\"", work:"PhD Researcher", followers:3400, following:456, posts:112 },
-  { id:40, name:"Siosaia Taufa", age:27, country:"Tonga", city:"Nuku'alofa", photo:"https://i.pravatar.cc/400?img=40", online:true, verified:true, bio:"Rugby player and traditional tatau artist 🏉 Tonga's spirit is in my rugby boots and my tattoo needles. Representing Pacific culture on the field and on skin. Faka'apa'apa always!", interests:["Rugby","Traditional Arts","Culture","Fitness","Music"], height:"6'2\"", work:"Rugby Athlete / Artist", followers:12300, following:456, posts:345 },
-  { id:41, name:"Lena Hoffmann", age:26, country:"Germany", city:"Munich", photo:"https://i.pravatar.cc/400?img=41", online:false, verified:true, bio:"Opera singer and Oktoberfest enthusiast 🎼 Bavaria runs in my blood. Performing Wagner and Strauss at the Munich Opera House while also genuinely loving a good pretzel and Weißbier!", interests:["Opera","Music","Beer Culture","Hiking","Travel"], height:"5'7\"", work:"Opera Singer", followers:9800, following:345, posts:234 },
-  { id:42, name:"Sofia Papadopoulos", age:29, country:"Greece", city:"Athens", photo:"https://i.pravatar.cc/400?img=42", online:true, verified:true, bio:"Archaeologist uncovering ancient Athens 🏺 The Acropolis is my daily inspiration. Restoring ancient pottery, teaching classical history, and defending Greek olive oil to the death!", interests:["Archaeology","History","Art","Cooking","Travel"], height:"5'5\"", work:"Archaeologist", followers:7600, following:456, posts:189 },
-  { id:43, name:"Tiffany Nguyen", age:24, country:"Vietnam", city:"Ho Chi Minh City", photo:"https://i.pravatar.cc/400?img=43", online:true, verified:true, bio:"Street food vlogger and motorbike adventurer 🛵 HCMC's streets have 9 million stories and I'm telling them all! My channel has 2M subscribers. The pho here will ruin all other pho for you!", interests:["Food","Vlogging","Travel","Motorbikes","Culture"], height:"5'2\"", work:"Content Creator", followers:2100000, following:567, posts:890 },
-  { id:44, name:"Vivienne Adeyemi", age:31, country:"Nigeria", city:"Abuja", photo:"https://i.pravatar.cc/400?img=44", online:true, verified:true, bio:"Fashion designer dressing Africa's future 👗 My designs have appeared at Lagos Fashion Week three times. Ankara fabric is my paint, Lagos is my runway. Also breeding award-winning orchids!", interests:["Fashion","Design","Nature","Travel","Business"], height:"5'8\"", work:"Fashion Designer", followers:34000, following:789, posts:567 },
-  { id:45, name:"Hira Baig", age:26, country:"Pakistan", city:"Lahore", photo:"https://i.pravatar.cc/400?img=45", online:false, verified:true, bio:"Classical Kathak dancer and IT entrepreneur 💻 Lahore's art and tech scenes are both thriving. By day I code, by evening I dance 1000-year-old compositions. Duality is my superpower!", interests:["Kathak","Dance","Tech","Entrepreneurship","Art"], height:"5'4\"", work:"Dancer & Developer", followers:8900, following:567, posts:234 },
-  { id:46, name:"Ama Asante", age:25, country:"Ghana", city:"Kumasi", photo:"https://i.pravatar.cc/400?img=46", online:true, verified:false, bio:"Kente weaver and fashion sustainability activist 🧵 Kumasi is the heartland of Ashanti culture. Weaving traditional Kente cloth while pushing the fashion industry toward ethical practices!", interests:["Weaving","Fashion","Culture","Sustainability","Art"], height:"5'6\"", work:"Artisan / Activist", followers:5600, following:345, posts:189 },
-  { id:47, name:"Anika Müller", age:27, country:"Austria", city:"Vienna", photo:"https://i.pravatar.cc/400?img=47", online:true, verified:true, bio:"Concert violinist and coffeehouse philosopher ☕ Vienna's coffee houses are where great ideas are born. Performing with the Vienna Philharmonic and debating Wittgenstein over melange!", interests:["Violin","Classical Music","Philosophy","Coffee","Art"], height:"5'6\"", work:"Violinist", followers:14500, following:345, posts:312 },
-  { id:48, name:"Ekaterina Volkov", age:28, country:"Russia", city:"St. Petersburg", photo:"https://i.pravatar.cc/400?img=48", online:false, verified:true, bio:"Hermitage Museum curator and ice skating champion 🏛️ St. Petersburg's white nights inspire everything I do. Protecting Russian art heritage while absolutely dominating the ice rink!", interests:["Art Curation","Ice Skating","History","Literature","Ballet"], height:"5'7\"", work:"Museum Curator", followers:6700, following:456, posts:178 },
-  { id:49, name:"Jasmine Oduya", age:24, country:"UK", city:"London", photo:"https://i.pravatar.cc/400?img=49", online:true, verified:true, bio:"NHS junior doctor and spoken word poet 🏥 Healing people at St. Thomas', healing souls at Poetry Slam. Born in Lagos, raised in London, heart in both. Tea is non-negotiable!", interests:["Medicine","Poetry","Culture","Music","Travel"], height:"5'5\"", work:"Junior Doctor / Poet", followers:7800, following:567, posts:145 },
-  { id:50, name:"Maria Santos", age:29, country:"Philippines", city:"Manila", photo:"https://i.pravatar.cc/400?img=50", online:true, verified:true, bio:"Marine archaeologist and free diver 🤿 The Philippines has 7,641 islands and I'm exploring every one. Discovering sunken Spanish galleons, free diving to 40m, and making killer adobo!", interests:["Archaeology","Diving","History","Cooking","Travel"], height:"5'3\"", work:"Marine Archaeologist", followers:11200, following:678, posts:389 }
-];
+  { id:1, name:"Sophia Laurent", age:27, country:"France", city:"Paris", photo:"https://i.pravatar.cc/400?img=1", online:true, bio:"Art curator by day, midnight baker by night 🥐 Passionate about contemporary art, French cinema, and weekend getaways to Provence. Looking to connect with curious souls from around the world!", interests:["Art","Cinema","Baking","Travel","Wine"], height:"5'6\"", work:"Art Curator",  },
+  { id:2, name:"Aiko Tanaka", age:24, country:"Japan", city:"Tokyo", photo:"https://i.pravatar.cc/400?img=2", online:true, bio:"Software engineer who loves matcha lattes ☕ When I'm not coding, you'll find me exploring Tokyo's hidden ramen spots or practicing kendo. Huge anime fan and aspiring manga artist!", interests:["Tech","Anime","Kendo","Ramen","Manga"], height:"5'2\"", work:"Software Engineer",  },
+  { id:3, name:"Isabella Romano", age:29, country:"Italy", city:"Milan", photo:"https://i.pravatar.cc/400?img=3", online:false, bio:"Fashion designer with a love for vintage Vespa rides 🛵 Milan born and raised. My life revolves around runway shows, aperitivo hour, and weekend trips to Lake Como. Let's share stories!", interests:["Fashion","Design","Travel","Food","Art"], height:"5'7\"", work:"Fashion Designer",  },
+  { id:4, name:"Amara Diallo", age:26, country:"Senegal", city:"Dakar", photo:"https://i.pravatar.cc/400?img=4", online:true, bio:"Journalist and storyteller 📝 Dakar is my muse. I write about African culture, music, and the untold stories of our generation. Also obsessed with Thiéboudienne and good debate!", interests:["Journalism","Music","Culture","Football","Writing"], height:"5'8\"", work:"Journalist",  },
+  { id:5, name:"Emma Johansson", age:25, country:"Sweden", city:"Stockholm", photo:"https://i.pravatar.cc/400?img=5", online:true, bio:"Environmental scientist who hikes every weekend 🏔️ Stockholm's nature is my playground. I'm passionate about sustainability, Nordic design, and very serious about my fika breaks!", interests:["Environment","Hiking","Design","Yoga","Cooking"], height:"5'9\"", work:"Environmental Scientist",  },
+  { id:6, name:"Zara Ahmed", age:28, country:"UAE", city:"Dubai", photo:"https://i.pravatar.cc/400?img=6", online:true, bio:"Architect designing the future of Dubai 🏗️ My days are blueprints and my evenings are rooftop views over the skyline. Love photography, oud music, and finding the best Shawarma spots!", interests:["Architecture","Photography","Music","Travel","Food"], height:"5'5\"", work:"Architect",  },
+  { id:7, name:"Yuna Park", age:23, country:"South Korea", city:"Seoul", photo:"https://i.pravatar.cc/400?img=7", online:true, bio:"K-pop dancer and dance academy instructor 💃 Seoul nights are electric! Training 6 days a week but always making time for street food tours in Gwangjang market. Life's short, dance more!", interests:["Dancing","K-pop","Food","Travel","Fitness"], height:"5'4\"", work:"Dance Instructor",  },
+  { id:8, name:"Camila Reyes", age:31, country:"Colombia", city:"Medellín", photo:"https://i.pravatar.cc/400?img=8", online:false, bio:"Entrepreneur and coffee farmer's daughter ☕ Medellín transformed beautifully, and so have I. Running my own eco-tourism startup. Salsa is non-negotiable. Adventure is my love language!", interests:["Business","Salsa","Coffee","Travel","Nature"], height:"5'6\"", work:"Entrepreneur",  },
+  { id:9, name:"Priya Sharma", age:26, country:"India", city:"Mumbai", photo:"https://i.pravatar.cc/400?img=9", online:true, bio:"Bollywood choreographer who moonlights as a chef 🎬 Between film sets and cooking experiments, I'm always chasing the next adventure. Music is my first language, Hindustani classical!", interests:["Dance","Bollywood","Cooking","Music","Yoga"], height:"5'4\"", work:"Choreographer",  },
+  { id:10, name:"Laila Hassan", age:27, country:"Egypt", city:"Cairo", photo:"https://i.pravatar.cc/400?img=10", online:true, bio:"Egyptologist and history podcast host 🏛️ I spend my days at the Cairo Museum and my evenings recording history stories. Obsessed with telling the world about ancient wonders!", interests:["History","Podcasting","Travel","Books","Photography"], height:"5'5\"", work:"Egyptologist",  },
+  { id:11, name:"Mei Lin", age:25, country:"China", city:"Shanghai", photo:"https://i.pravatar.cc/400?img=11", online:false, bio:"Digital artist and gaming enthusiast 🎮 Shanghai's art scene is booming and I'm here for it! Creating digital art, streaming on Bilibili, and finding the best Xiaolongbao joints!", interests:["Art","Gaming","Tech","Food","Photography"], height:"5'3\"", work:"Digital Artist",  },
+  { id:12, name:"Elena Popescu", age:29, country:"Romania", city:"Bucharest", photo:"https://i.pravatar.cc/400?img=12", online:true, bio:"Travel photographer who's visited 62 countries 📸 Currently based in Bucharest but rarely home! My camera is my passport. Looking for travel buddies and fellow adventurers!", interests:["Photography","Travel","Adventure","Culture","Writing"], height:"5'7\"", work:"Photographer",  },
+  { id:13, name:"Nadia Okonkwo", age:28, country:"Nigeria", city:"Lagos", photo:"https://i.pravatar.cc/400?img=13", online:true, bio:"Investment banker who writes Afrobeats lyrics on the side 🎵 Lagos never sleeps, neither do I! By day I move markets, by night I move dance floors. Jollof rice debates welcome!", interests:["Finance","Music","Dance","Fashion","Food"], height:"5'8\"", work:"Investment Banker",  },
+  { id:14, name:"Hana Muller", age:24, country:"Germany", city:"Berlin", photo:"https://i.pravatar.cc/400?img=14", online:true, bio:"Electronic music producer and yoga teacher 🎧 Berlin's underground scene is my home. Studio by night, yoga mat by morning. Minimal techno, green smoothies, and late sunsets!", interests:["Music","Yoga","DJing","Travel","Meditation"], height:"5'6\"", work:"Music Producer",  },
+  { id:15, name:"Valeria Moreau", age:30, country:"Brazil", city:"São Paulo", photo:"https://i.pravatar.cc/400?img=15", online:false, bio:"Marine biologist protecting the Amazon 🌊 São Paulo girl but oceans are my real home. Diving, conservation advocacy, and making sure my açaí bowl is perfect every morning!", interests:["Marine Biology","Diving","Nature","Fitness","Cooking"], height:"5'5\"", work:"Marine Biologist",  },
+  { id:16, name:"Oksana Kovalenko", age:27, country:"Ukraine", city:"Kyiv", photo:"https://i.pravatar.cc/400?img=16", online:true, bio:"Ballet dancer and pastry chef-in-training 🩰 Kyiv's culture runs deep in my bones. On stage I'm a swan, in the kitchen I'm a disaster. I wouldn't have it any other way!", interests:["Ballet","Cooking","Art","Literature","Fashion"], height:"5'8\"", work:"Ballerina",  },
+  { id:17, name:"Fatima Al-Rashidi", age:26, country:"Morocco", city:"Marrakech", photo:"https://i.pravatar.cc/400?img=17", online:true, bio:"Perfumer crafting the scents of Marrakech 🌹 My family has made traditional attar for five generations. Science meets art in my lab. Also an avid ceramicist and souk explorer!", interests:["Perfumery","Ceramics","Art","Culture","Travel"], height:"5'4\"", work:"Perfumer",  },
+  { id:18, name:"Akira Sato", age:28, country:"Japan", city:"Osaka", photo:"https://i.pravatar.cc/400?img=18", online:false, bio:"Sushi chef turned YouTuber 🍣 Osaka's food culture is the greatest on Earth — fight me. I make tutorials on traditional Japanese cooking. Also secretly great at karaoke!", interests:["Cooking","YouTube","Gaming","Anime","Football"], height:"5'9\"", work:"Chef / Content Creator",  },
+  { id:19, name:"Ingrid Svensson", age:25, country:"Norway", city:"Oslo", photo:"https://i.pravatar.cc/400?img=19", online:true, bio:"Olympic swimmer and marine conservationist 🏊 The Norwegian fjords shaped me. Training for the next games while also fighting to keep our oceans clean. Coffee is fuel, water is life!", interests:["Swimming","Conservation","Fitness","Nature","Travel"], height:"5'10\"", work:"Professional Athlete",  },
+  { id:20, name:"Mia Kowalski", age:27, country:"Poland", city:"Warsaw", photo:"https://i.pravatar.cc/400?img=20", online:true, bio:"Game developer by day, LARP organizer by weekend ⚔️ Warsaw's gaming scene is my kingdom. Building the next indie hit and organizing the biggest medieval LARP in Eastern Europe!", interests:["Gaming","LARP","Tech","Fantasy","History"], height:"5'5\"", work:"Game Developer",  },
+  { id:21, name:"Ayasha Bright Cloud", age:29, country:"Canada", city:"Vancouver", photo:"https://i.pravatar.cc/400?img=21", online:true, bio:"Indigenous rights lawyer and pow-wow dancer 🦅 Vancouver's mountains inspire my advocacy. Fighting for Indigenous communities in court, honoring ancestors on the dance floor!", interests:["Law","Culture","Dancing","Nature","Activism"], height:"5'7\"", work:"Lawyer",  },
+  { id:22, name:"Rania Mansour", age:26, country:"Lebanon", city:"Beirut", photo:"https://i.pravatar.cc/400?img=22", online:true, bio:"Architect rebuilding Beirut one blueprint at a time 🏛️ My city is resilient, and so am I. Architecture, street art, and hummus debates fuel my days. Beirut will rise again!", interests:["Architecture","Art","Travel","Music","Food"], height:"5'5\"", work:"Architect",  },
+  { id:23, name:"Chiara Esposito", age:24, country:"Italy", city:"Naples", photo:"https://i.pravatar.cc/400?img=23", online:false, bio:"Neapolitan pizza chef and world pizza champion 🍕 Yes, I have won awards for making the world's best Margherita. No, I won't share the secret recipe. Vesuvio view is mandatory!", interests:["Cooking","Food","History","Football","Travel"], height:"5'4\"", work:"Executive Chef",  },
+  { id:24, name:"Leila Ahmadi", age:28, country:"Iran", city:"Tehran", photo:"https://i.pravatar.cc/400?img=24", online:true, bio:"Poet and calligraphy artist 🖋️ Persian poetry runs in my veins. Rumi is my daily companion. Creating art that bridges the ancient and modern. Tea ceremonies are sacred!", interests:["Poetry","Calligraphy","Art","Literature","Music"], height:"5'5\"", work:"Artist & Poet",  },
+  { id:25, name:"Sana Kovács", age:26, country:"Hungary", city:"Budapest", photo:"https://i.pravatar.cc/400?img=25", online:true, bio:"Thermal spa architect and folk music enthusiast 🎵 Budapest is the most underrated city in Europe! Designing sustainable spas by day, playing the hurdy-gurdy by night. Yes, really!", interests:["Architecture","Folk Music","Spas","History","Travel"], height:"5'6\"", work:"Architect",  },
+  { id:26, name:"Daniela Cruz", age:30, country:"Mexico", city:"Mexico City", photo:"https://i.pravatar.cc/400?img=26", online:true, bio:"Muralist and Frida Kahlo scholar 🎨 CDMX's street art scene wouldn't be the same without me (I'm kidding, mostly). Creating large-scale murals and teaching art history at UNAM!", interests:["Mural Art","History","Teaching","Food","Photography"], height:"5'3\"", work:"Artist / Academic",  },
+  { id:27, name:"Keiko Watanabe", age:32, country:"Japan", city:"Kyoto", photo:"https://i.pravatar.cc/400?img=27", online:false, bio:"Tea ceremony master and ikebana teacher 🍵 Kyoto's seasons guide my practice. Over 15 years studying the way of tea. Finding beauty in stillness, wabi-sabi in everyday moments!", interests:["Tea Ceremony","Ikebana","Meditation","Nature","Traditional Arts"], height:"5'3\"", work:"Tea Master / Teacher",  },
+  { id:28, name:"Ana Lima", age:24, country:"Brazil", city:"Rio de Janeiro", photo:"https://i.pravatar.cc/400?img=28", online:true, bio:"Capoeira athlete and samba queen 💃 Copacabana sunrise is my alarm clock. Training capoeira 5 hours a day, samba school three nights a week. Carnaval is literally my Super Bowl!", interests:["Capoeira","Samba","Beach","Fitness","Music"], height:"5'7\"", work:"Martial Arts Athlete",  },
+  { id:29, name:"Yuki Nakamura", age:25, country:"Japan", city:"Sapporo", photo:"https://i.pravatar.cc/400?img=29", online:true, bio:"Ski instructor and ramen connoisseur 🎿 Hokkaido powder snow is the best in the world — that's a fact. Teaching skiing all winter, traveling all summer. Miso ramen is my religion!", interests:["Skiing","Travel","Food","Photography","Music"], height:"5'10\"", work:"Ski Instructor",  },
+  { id:30, name:"Asel Nurlanovna", age:27, country:"Kazakhstan", city:"Almaty", photo:"https://i.pravatar.cc/400?img=30", online:true, bio:"Programmer and traditional horse rider 🐎 Almaty is the most stunning city with mountains as backdrop. Coding in Go, riding on weekends. Ancient Silk Road meets Silicon Valley!", interests:["Programming","Horse Riding","Nature","Tech","History"], height:"5'6\"", work:"Backend Developer",  },
+  { id:31, name:"Marta Fernandez", age:29, country:"Spain", city:"Barcelona", photo:"https://i.pravatar.cc/400?img=31", online:false, bio:"Flamenco dancer and architect of feeling ❤️‍🔥 Barcelona pulses in my blood. Gaudi is my muse, flamenco is my soul. Performing worldwide but always returning to my Mediterranean home!", interests:["Flamenco","Architecture","Art","Travel","Food"], height:"5'6\"", work:"Dancer & Teacher",  },
+  { id:32, name:"Nina Osei", age:25, country:"Ghana", city:"Accra", photo:"https://i.pravatar.cc/400?img=32", online:true, bio:"Fashion photographer capturing Accra's style revolution 📸 Ghana's fashion scene is having its moment and I'm documenting every bit of it. Black excellence in every frame!", interests:["Photography","Fashion","Culture","Travel","Music"], height:"5'7\"", work:"Fashion Photographer",  },
+  { id:33, name:"Astrid Berg", age:28, country:"Finland", city:"Helsinki", photo:"https://i.pravatar.cc/400?img=33", online:true, bio:"UX designer and wild berry picker 🫐 Helsinki summers are magical and I spend them barefoot in the forest. Designing apps that feel human, sauna hopping, and eating too much lingonberry jam!", interests:["Design","Nature","UX","Coding","Hiking"], height:"5'7\"", work:"UX Designer",  },
+  { id:34, name:"Bianca Torres", age:27, country:"Portugal", city:"Lisbon", photo:"https://i.pravatar.cc/400?img=34", online:true, bio:"Fado singer and maritime historian 🎶 Lisbon's saudade lives inside me. Singing fado in the Alfama district, researching Portugal's Age of Discovery. The sea calls to all of us!", interests:["Fado","Music","History","Travel","Ocean"], height:"5'5\"", work:"Singer / Historian",  },
+  { id:35, name:"Dara Kim", age:24, country:"South Korea", city:"Busan", photo:"https://i.pravatar.cc/400?img=35", online:true, bio:"Marine biologist and BTS-level karaoke enthusiast 🌊 Busan's ocean is my lab. Studying coral reef recovery while belting out K-pop every Friday night. Best of both worlds!", interests:["Marine Biology","Karaoke","K-pop","Beach","Science"], height:"5'4\"", work:"Marine Biologist",  },
+  { id:36, name:"Catalina Ionescu", age:30, country:"Romania", city:"Cluj", photo:"https://i.pravatar.cc/400?img=36", online:false, bio:"Data scientist and medieval castle explorer 🏰 Transylvania is home. Finding patterns in data, finding history in ruins. Cluj's tech scene is booming — I'm here for every byte!", interests:["Data Science","History","Travel","Music","Coding"], height:"5'6\"", work:"Data Scientist",  },
+  { id:37, name:"Alinta Watson", age:26, country:"Australia", city:"Sydney", photo:"https://i.pravatar.cc/400?img=37", online:true, bio:"Surf instructor and marine conservationist 🏄 Bondi Beach is my office. Teaching people to catch waves while fighting to keep our oceans plastic-free. Vegemite is an acquired taste!", interests:["Surfing","Conservation","Nature","Fitness","Travel"], height:"5'6\"", work:"Surf Instructor",  },
+  { id:38, name:"Yara El-Sayed", age:28, country:"Egypt", city:"Alexandria", photo:"https://i.pravatar.cc/400?img=38", online:true, bio:"Classical pianist and Mediterranean soul 🎹 Alexandria sits between the sea and history. Performing Beethoven and Fairuz with equal passion. The Great Library lives in my heart!", interests:["Piano","Music","History","Art","Literature"], height:"5'5\"", work:"Concert Pianist",  },
+  { id:39, name:"Petra Novak", age:25, country:"Czech Republic", city:"Prague", photo:"https://i.pravatar.cc/400?img=39", online:true, bio:"Quantum physics PhD student and beer sommelier 🍺 Prague's genius is in its bridges and breweries! Studying quantum entanglement by day, rating craft beers by evening. Bohemian by choice!", interests:["Physics","Beer","History","Music","Cycling"], height:"5'6\"", work:"PhD Researcher",  },
+  { id:40, name:"Siosaia Taufa", age:27, country:"Tonga", city:"Nuku'alofa", photo:"https://i.pravatar.cc/400?img=40", online:true, bio:"Rugby player and traditional tatau artist 🏉 Tonga's spirit is in my rugby boots and my tattoo needles. Representing Pacific culture on the field and on skin. Faka'apa'apa always!", interests:["Rugby","Traditional Arts","Culture","Fitness","Music"], height:"6'2\"", work:"Rugby Athlete / Artist",  },
+  { id:41, name:"Lena Hoffmann", age:26, country:"Germany", city:"Munich", photo:"https://i.pravatar.cc/400?img=41", online:false, bio:"Opera singer and Oktoberfest enthusiast 🎼 Bavaria runs in my blood. Performing Wagner and Strauss at the Munich Opera House while also genuinely loving a good pretzel and Weißbier!", interests:["Opera","Music","Beer Culture","Hiking","Travel"], height:"5'7\"", work:"Opera Singer",  },
+  { id:42, name:"Sofia Papadopoulos", age:29, country:"Greece", city:"Athens", photo:"https://i.pravatar.cc/400?img=42", online:true, bio:"Archaeologist uncovering ancient Athens 🏺 The Acropolis is my daily inspiration. Restoring ancient pottery, teaching classical history, and defending Greek olive oil to the death!", interests:["Archaeology","History","Art","Cooking","Travel"], height:"5'5\"", work:"Archaeologist",  },
+  { id:43, name:"Tiffany Nguyen", age:24, country:"Vietnam", city:"Ho Chi Minh City", photo:"https://i.pravatar.cc/400?img=43", online:true, bio:"Street food vlogger and motorbike adventurer 🛵 HCMC's streets have 9 million stories and I'm telling them all! My channel has 2M subscribers. The pho here will ruin all other pho for you!", interests:["Food","Vlogging","Travel","Motorbikes","Culture"], height:"5'2\"", work:"Content Creator",  },
+  { id:44, name:"Vivienne Adeyemi", age:31, country:"Nigeria", city:"Abuja", photo:"https://i.pravatar.cc/400?img=44", online:true, bio:"Fashion designer dressing Africa's future 👗 My designs have appeared at Lagos Fashion Week three times. Ankara fabric is my paint, Lagos is my runway. Also breeding award-winning orchids!", interests:["Fashion","Design","Nature","Travel","Business"], height:"5'8\"", work:"Fashion Designer",  },
+  { id:45, name:"Hira Baig", age:26, country:"Pakistan", city:"Lahore", photo:"https://i.pravatar.cc/400?img=45", online:false, bio:"Classical Kathak dancer and IT entrepreneur 💻 Lahore's art and tech scenes are both thriving. By day I code, by evening I dance 1000-year-old compositions. Duality is my superpower!", interests:["Kathak","Dance","Tech","Entrepreneurship","Art"], height:"5'4\"", work:"Dancer & Developer",  },
+  { id:46, name:"Ama Asante", age:25, country:"Ghana", city:"Kumasi", photo:"https://i.pravatar.cc/400?img=46", online:true, bio:"Kente weaver and fashion sustainability activist 🧵 Kumasi is the heartland of Ashanti culture. Weaving traditional Kente cloth while pushing the fashion industry toward ethical practices!", interests:["Weaving","Fashion","Culture","Sustainability","Art"], height:"5'6\"", work:"Artisan / Activist",  },
+  { id:47, name:"Anika Müller", age:27, country:"Austria", city:"Vienna", photo:"https://i.pravatar.cc/400?img=47", online:true, bio:"Concert violinist and coffeehouse philosopher ☕ Vienna's coffee houses are where great ideas are born. Performing with the Vienna Philharmonic and debating Wittgenstein over melange!", interests:["Violin","Classical Music","Philosophy","Coffee","Art"], height:"5'6\"", work:"Violinist",  },
+  { id:48, name:"Ekaterina Volkov", age:28, country:"Russia", city:"St. Petersburg", photo:"https://i.pravatar.cc/400?img=48", online:false, bio:"Hermitage Museum curator and ice skating champion 🏛️ St. Petersburg's white nights inspire everything I do. Protecting Russian art heritage while absolutely dominating the ice rink!", interests:["Art Curation","Ice Skating","History","Literature","Ballet"], height:"5'7\"", work:"Museum Curator",  },
+  { id:49, name:"Jasmine Oduya", age:24, country:"UK", city:"London", photo:"https://i.pravatar.cc/400?img=49", online:true, bio:"NHS junior doctor and spoken word poet 🏥 Healing people at St. Thomas', healing souls at Poetry Slam. Born in Lagos, raised in London, heart in both. Tea is non-negotiable!", interests:["Medicine","Poetry","Culture","Music","Travel"], height:"5'5\"", work:"Junior Doctor / Poet",  },
+  { id:50, name:"Maria Santos", age:29, country:"Philippines", city:"Manila", photo:"https://i.pravatar.cc/400?img=50", online:true, bio:"Marine archaeologist and free diver 🤿 The Philippines has 7,641 islands and I'm exploring every one. Discovering sunken Spanish galleons, free diving to 40m, and making killer adobo!", interests:["Archaeology","Diving","History","Cooking","Travel"], height:"5'3\"", work:"Marine Archaeologist",  }
+].map(profile => ({ ...profile, isDemo: true }));
 
 // ============================================================
 // SAFE STORAGE — never throws, falls back to in-memory if blocked
@@ -1475,7 +1492,11 @@ function getProfile(id) {
   if (!base) return null;
   const edit = profileEditsCache[base.id];
   if (!edit) return base;
-  const merged = { ...base, ...edit };
+  const merged = { ...base, ...edit, isDemo: true };
+  delete merged.verified;
+  delete merged.followers;
+  delete merged.following;
+  delete merged.posts;
   if (typeof edit.interests === 'string') {
     merged.interests = edit.interests.split(',').map(s => s.trim()).filter(Boolean);
   }
@@ -1486,7 +1507,11 @@ function getAllProfiles() {
   return PROFILES.map(base => {
     const edit = profileEditsCache[base.id];
     if (!edit) return base;
-    const merged = { ...base, ...edit };
+    const merged = { ...base, ...edit, isDemo: true };
+    delete merged.verified;
+    delete merged.followers;
+    delete merged.following;
+    delete merged.posts;
     if (typeof edit.interests === 'string') {
       merged.interests = edit.interests.split(',').map(s => s.trim()).filter(Boolean);
     }
@@ -1502,6 +1527,18 @@ let state = {
   authTab: 'login',
   authLoading: false,
   authError: null,
+  signupInProgress: false,
+  googleSignInInProgress: false,
+  ageConfirmed: false,
+  showAgeGate: false,
+  fictionalNoticeAcknowledged: false,
+  showFictionNotice: false,
+  pendingChatId: null,
+  blockedProfiles: [],
+  reportDialog: null,
+  reportReason: 'other',
+  reportDetails: '',
+  deletionRequestPending: false,
   sessionChecking: true, // true until Firebase confirms whether user is logged in
   maintenanceMode: false, // true if Firestore is unreachable/misconfigured — shows a friendly holding screen
   showInstallBanner: false,
@@ -1510,6 +1547,7 @@ let state = {
   selectedProfile: null,
   activeChat: null,
   conversations: {},  // profileId -> [{role, content, time}]
+  conversationDocIds: {}, // profileId -> Firestore document ID
   messageCounts: {},  // profileId -> number of user messages
   unlockedProfiles: {}, // profileId -> true
   unlockedGlobal: false, // true once admin confirms M-Pesa payment
@@ -1533,6 +1571,25 @@ let state = {
 };
 
 const FILTERS = ['All','Europe','Asia','Africa','Americas','Middle East','Oceania'];
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[char]);
+}
+
+function safeImageUrl(value) {
+  try {
+    const url = new URL(String(value || ''), window.location.origin);
+    return ['https:', 'http:'].includes(url.protocol) ? escapeHtml(url.href) : '';
+  } catch {
+    return '';
+  }
+}
 
 const REGION_MAP = {
   France:'Europe', Italy:'Europe', Sweden:'Europe', Romania:'Europe',
@@ -1680,6 +1737,10 @@ function renderAuth() {
           <label class="form-label">Password</label>
           <input type="password" class="form-input" id="signup-pass" placeholder="Min 8 characters">
         </div>
+        <label style="display:flex;align-items:flex-start;gap:10px;font-size:12px;color:var(--muted);margin:14px 0;">
+          <input type="checkbox" id="signup-age-confirm" style="margin-top:3px;">
+          <span>I confirm that I am 18 years of age or older. See our <a href="/privacy.html" target="_blank" rel="noopener">Privacy Notice</a> and <a href="/terms.html" target="_blank" rel="noopener">Terms of Service</a>.</span>
+        </label>
         <button class="btn-primary" onclick="doSignup()" ${state.authLoading?'disabled':''}>${state.authLoading?'Creating account...':'Create Account →'}</button>
       `}
 
@@ -1695,8 +1756,9 @@ function renderAuth() {
         ${state.authLoading?'Please wait...':'Continue with Google'}
       </button>
 
-      ${state.authError ? `<div style="margin-top:14px;padding:10px 14px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:10px;color:#f87171;font-size:13px;">${state.authError}</div>` : ''}
+      ${state.authError ? `<div style="margin-top:14px;padding:10px 14px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:10px;color:#f87171;font-size:13px;">${escapeHtml(state.authError)}</div>` : ''}
     </div>
+    <div style="text-align:center;margin-top:18px;font-size:12px;"><a href="/privacy.html">Privacy Notice</a> · <a href="/terms.html">Terms of Service</a></div>
   </div>
   `;
 }
@@ -1753,11 +1815,18 @@ function renderApp() {
       ${state.view==='refer' ? renderReferPage() : ''}
       ${state.view==='profile' ? renderProfilePage() : ''}
     </main>
+
+    <footer style="grid-column:1/-1;text-align:center;padding:12px 16px 20px;font-size:12px;color:var(--muted);">
+      <a href="/privacy.html">Privacy Notice</a> · <a href="/terms.html">Terms of Service</a> · <button onclick="requestAccountDeletion()" style="background:none;border:0;color:inherit;text-decoration:underline;cursor:pointer;">Request account deletion</button>
+    </footer>
     
     ${state.selectedProfile ? renderProfileModal() : ''}
     ${state.paywall ? renderPaywallModal() : ''}
     ${state.showWithdraw ? renderWithdrawModal() : ''}
-    ${state.toast ? `<div class="toast">${state.toast}</div>` : ''}
+    ${state.showAgeGate ? renderAgeConfirmationModal() : ''}
+    ${state.showFictionNotice ? renderFictionNoticeModal() : ''}
+    ${state.reportDialog ? renderReportModal() : ''}
+    ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ''}
   </div>
   `;
 }
@@ -1798,16 +1867,16 @@ function renderHome() {
 function renderProfileCard(p) {
   return `
   <div class="profile-card" onclick="openProfile(${p.id})">
-    ${p.verified ? '<div class="verified-badge">✓ Verified</div>' : ''}
-    <img class="profile-card-photo" src="${p.photo}" alt="${p.name}" loading="lazy" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer">
+    <img class="profile-card-photo" src="${safeImageUrl(p.photo)}" alt="${escapeHtml(p.name)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/400?img=51'">
     <div class="profile-card-body">
-      <div class="profile-card-name">${p.name}, ${p.age}</div>
+      <div class="profile-card-name">${escapeHtml(p.name)}, ${escapeHtml(p.age)}</div>
+      <div class="profile-demo-label">Demo / fictional character</div>
       <div class="profile-card-meta">
         ${p.online ? '<span class="online-dot"></span>' : ''}
-        <span>${p.city}, ${p.country}</span>
+        <span>${escapeHtml(p.city)}, ${escapeHtml(p.country)}</span>
       </div>
       <div class="profile-card-tags">
-        ${p.interests.slice(0,2).map(i=>`<span class="tag">${i}</span>`).join('')}
+        ${p.interests.slice(0,2).map(i=>`<span class="tag">${escapeHtml(i)}</span>`).join('')}
       </div>
     </div>
   </div>
@@ -1819,35 +1888,20 @@ function renderProfileModal() {
   return `
   <div class="modal-overlay" onclick="closeProfile(event)">
     <div class="modal-card" onclick="event.stopPropagation()">
-      <img class="modal-photo" src="${p.photo}" alt="${p.name}" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer">
+      <img class="modal-photo" src="${safeImageUrl(p.photo)}" alt="${escapeHtml(p.name)}" referrerpolicy="no-referrer" onerror="this.src='https://i.pravatar.cc/400?img=51'">
       <div class="modal-body">
-        <div class="modal-name">${p.name} ${p.verified?'✓':''}</div>
-        <div class="modal-location">📍 ${p.city}, ${p.country} · 🎂 ${p.age} years old · 📏 ${p.height} · 💼 ${p.work}</div>
-        
-        <div class="stats-row">
-          <div class="stat-box">
-            <div class="stat-num">${(p.followers/1000).toFixed(1)}K</div>
-            <div class="stat-label">Followers</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-num">${p.following}</div>
-            <div class="stat-label">Following</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-num">${p.posts}</div>
-            <div class="stat-label">Posts</div>
-          </div>
-        </div>
-        
-        <div class="modal-bio">${p.bio}</div>
+        <div class="modal-name">${escapeHtml(p.name)}</div>
+        <div class="profile-demo-label">Demo / fictional character</div>
+        <div class="modal-location">📍 ${escapeHtml(p.city)}, ${escapeHtml(p.country)} · 🎂 ${escapeHtml(p.age)} years old · 📏 ${escapeHtml(p.height)} · 💼 ${escapeHtml(p.work)}</div>
+        <div class="modal-bio">${escapeHtml(p.bio)}</div>
         
         <div class="interests-row">
-          ${p.interests.map(i => `<span class="interest-tag">✦ ${i}</span>`).join('')}
+          ${p.interests.map(i => `<span class="interest-tag">✦ ${escapeHtml(i)}</span>`).join('')}
         </div>
         
         <div class="modal-actions">
           <button class="btn-close" onclick="closeProfile(null)">✕ Close</button>
-          <button class="btn-chat" onclick="startChat(${p.id})">💬 Message ${p.name.split(' ')[0]}</button>
+          <button class="btn-chat" onclick="startChat(${p.id})">💬 Message ${escapeHtml(p.name.split(' ')[0])}</button>
         </div>
       </div>
     </div>
@@ -2004,7 +2058,7 @@ function renderPaywallModal() {
         <div class="stk-status">✅ Payment confirmed. Full access has been unlocked.</div>
         <button class="btn-primary" onclick="state.paywall=null;state.stkSent=false;state.paymentStatus=null;render()" style="width:100%;margin-top:14px;">Continue</button>
       ` : state.paymentStatus === 'failed' || state.paymentStatus === 'cancelled' || state.paymentStatus === 'expired' ? `
-        <div class="stk-status">⚠️ Payment ${state.paymentStatus}. Please try again.</div>
+        <div class="stk-status">⚠️ Payment ${escapeHtml(state.paymentStatus)}. Please try again.</div>
         <button class="btn-primary" onclick="state.stkSent=false;state.paymentStatus=null;render()">Try again</button>
         <button class="btn-close" onclick="state.paywall=null;state.stkSent=false;state.paymentStatus=null;render()" style="width:100%;margin-top:10px;">Close</button>
       ` : `
@@ -2020,6 +2074,67 @@ function renderPaywallModal() {
     </div>
   </div>
   `;
+}
+
+function renderAgeConfirmationModal() {
+  return `
+  <div class="modal-overlay">
+    <div class="paywall-modal" role="dialog" aria-modal="true" aria-labelledby="age-confirm-title">
+      <div class="paywall-icon">🔞</div>
+      <div class="paywall-title" id="age-confirm-title">Confirm your age</div>
+      <div class="paywall-text">ConnectGlobal is for adults aged 18 and over. Confirm your age to continue using chat.</div>
+      <label style="display:flex;align-items:flex-start;gap:10px;text-align:left;font-size:13px;margin:18px 0;">
+        <input type="checkbox" id="age-gate-confirm" style="margin-top:3px;">
+        <span>I confirm that I am at least 18 years old.</span>
+      </label>
+      <button class="btn-primary" onclick="confirmAgeGate()">Confirm and continue</button>
+      <button class="btn-close" onclick="doLogout()" style="width:100%;margin-top:10px;">Log out</button>
+    </div>
+  </div>`;
+}
+
+function renderFictionNoticeModal() {
+  return `
+  <div class="modal-overlay">
+    <div class="paywall-modal" role="dialog" aria-modal="true" aria-labelledby="fiction-notice-title">
+      <div class="paywall-icon">ℹ️</div>
+      <div class="paywall-title" id="fiction-notice-title">About these conversations</div>
+      <div class="paywall-text">You are messaging a fictional demo character, not a verified real person. Replies may come from the ConnectGlobal team. Please do not share sensitive information.</div>
+      <button class="btn-primary" onclick="acknowledgeFictionNotice()">I understand — continue</button>
+      <button class="btn-close" onclick="state.showFictionNotice=false;state.pendingChatId=null;render()" style="width:100%;margin-top:10px;">Cancel</button>
+    </div>
+  </div>`;
+}
+
+function renderReportModal() {
+  const { profileId, messageIndex } = state.reportDialog;
+  const profile = getProfile(profileId);
+  const message = messageIndex === null ? null : state.conversations[profileId]?.[messageIndex];
+  const categories = [
+    ['harassment', 'Harassment or bullying'],
+    ['scam_or_fraud', 'Scam or fraud'],
+    ['impersonation', 'Impersonation'],
+    ['sexual_content', 'Sexual content'],
+    ['underage', 'Underage person'],
+    ['threats', 'Threats or violence'],
+    ['other', 'Other']
+  ];
+  return `
+  <div class="modal-overlay" onclick="state.reportDialog=null;render()">
+    <div class="paywall-modal" role="dialog" aria-modal="true" onclick="event.stopPropagation()">
+      <div class="paywall-title">Report ${message ? 'message' : 'profile'}</div>
+      <div class="paywall-text">${escapeHtml(profile?.name || 'Unknown profile')}</div>
+      ${message ? `<div style="max-height:120px;overflow:auto;padding:10px;background:var(--surface2);border-radius:8px;margin-bottom:12px;">${escapeHtml(message.content)}</div>` : ''}
+      <label class="form-label" for="report-reason">Reason</label>
+      <select class="form-input" id="report-reason" onchange="state.reportReason=this.value">
+        ${categories.map(([value, label]) => `<option value="${value}" ${state.reportReason === value ? 'selected' : ''}>${label}</option>`).join('')}
+      </select>
+      <label class="form-label" for="report-details" style="margin-top:12px;">Additional details (optional)</label>
+      <textarea class="form-input" id="report-details" rows="3" oninput="state.reportDetails=this.value">${escapeHtml(state.reportDetails)}</textarea>
+      <button class="btn-primary" onclick="submitReport()" style="margin-top:14px;">Submit report</button>
+      <button class="btn-close" onclick="state.reportDialog=null;render()" style="width:100%;margin-top:8px;">Cancel</button>
+    </div>
+  </div>`;
 }
 
 function renderChat() {
@@ -2045,12 +2160,13 @@ function renderChat() {
         return `
         <div class="chat-item ${state.activeChat===p.id?'active':''}" onclick="openChat(${p.id})">
           <div class="chat-avatar-wrap">
-            <img class="chat-avatar" src="${p.photo}" alt="${p.name}" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer">
+            <img class="chat-avatar" src="${safeImageUrl(p.photo)}" alt="${escapeHtml(p.name)}" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer">
             ${p.online?'<span class="chat-online-dot"></span>':''}
           </div>
           <div class="chat-item-info">
-            <div class="chat-item-name">${p.name.split(' ')[0]}</div>
-            <div class="chat-item-preview">${last ? (last.role==='assistant'?last.content:'You: '+last.content) : 'Start a conversation!'}</div>
+            <div class="chat-item-name">${escapeHtml(p.name.split(' ')[0])}</div>
+            <div class="profile-demo-label">Demo / fictional character</div>
+            <div class="chat-item-preview">${last ? escapeHtml(last.role==='assistant'?last.content:'You: '+last.content) : 'Start a conversation!'}</div>
           </div>
           <div>
             <div class="chat-item-time">${formatTime(new Date())}</div>
@@ -2077,16 +2193,20 @@ function renderChatWindow() {
   const msgs = state.conversations[p.id] || [];
   const count = state.messageCounts[p.id] || 0;
   const unlocked = state.unlockedProfiles[p.id] || state.unlockedGlobal;
+  const blocked = state.blockedProfiles.includes(Number(p.id));
   
   return `
   <div class="chat-window">
     <div class="chat-header">
       <button class="chat-back-btn" onclick="state.activeChat=null;render()">← Back</button>
-      <img class="chat-avatar" src="${p.photo}" style="width:44px;height:44px;" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer" alt="${p.name}">
+      <img class="chat-avatar" src="${safeImageUrl(p.photo)}" style="width:44px;height:44px;" onerror="this.src='https://i.pravatar.cc/400?img=51'" referrerpolicy="no-referrer" alt="${escapeHtml(p.name)}">
       <div style="flex:1">
-        <div class="chat-header-name">${p.name}</div>
+        <div class="chat-header-name">${escapeHtml(p.name)}</div>
+        <div class="profile-demo-label">Demo / fictional character</div>
         <div class="chat-header-status">${p.online?'🟢 Online now':'⚪ Last seen recently'}</div>
       </div>
+      <button class="btn-close" onclick="openReportDialog(${p.id})">Report</button>
+      <button class="btn-close" onclick="toggleBlockProfile(${p.id})">${blocked ? 'Unblock' : 'Block'}</button>
       <div style="font-size:13px;color:var(--muted);">
         ${!unlocked ? `${Math.max(0,3-count)} free msg${Math.max(0,3-count)!==1?'s':''} left` : '✨ Full access'}
       </div>
@@ -2096,20 +2216,30 @@ function renderChatWindow() {
       ${msgs.length === 0 ? `
         <div style="text-align:center;color:var(--muted);padding:40px;font-size:14px;">
           <div style="font-size:48px;margin-bottom:12px;">${p.photo?'':'👋'}</div>
-          Say hello to ${p.name.split(' ')[0]}!<br>
+          Say hello to ${escapeHtml(p.name.split(' ')[0])}!<br>
           <span style="font-size:12px;">${unlocked?'Unlimited messages':'You have 3 free messages'}</span>
         </div>
-      ` : msgs.map(m => `
+      ` : msgs.map((m, messageIndex) => `
         <div class="message ${m.role==='user'?'sent':'received'}">
-          ${m.content.startsWith('__img__')
-            ? `<img src="${m.content.slice(7)}" style="max-width:200px;border-radius:10px;display:block;" referrerpolicy="no-referrer">`
-            : m.content}
+          ${String(m.content || '').startsWith('__img__')
+            ? `<img src="${safeImageUrl(String(m.content).slice(7))}" style="max-width:200px;border-radius:10px;display:block;" referrerpolicy="no-referrer" alt="Shared image">`
+            : escapeHtml(m.content)}
           <div class="message-time">${formatTime(m.time)}</div>
+          <button class="report-message-btn" onclick="openReportDialog(${p.id},${messageIndex})">Report</button>
         </div>
       `).join('')}
 
     </div>
     
+    ${blocked ? `
+    <div class="chat-input-area" style="justify-content:center;color:var(--muted);">
+      This profile is blocked. Messages are disabled in both directions.
+    </div>
+    ` : state.suspended ? `
+    <div class="chat-input-area" style="justify-content:center;color:var(--muted);">
+      Your account is suspended; you cannot send messages.
+    </div>
+    ` : `
     <div class="chat-input-area">
       <label for="chat-photo-upload" style="width:44px;height:44px;border-radius:50%;background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:18px;flex-shrink:0;">📷</label>
       <input type="file" id="chat-photo-upload" accept="image/*" style="display:none;" onchange="sendChatPhoto()">
@@ -2117,6 +2247,7 @@ function renderChatWindow() {
         onkeydown="handleChatKey(event)" oninput="autoResize(this)"></textarea>
       <button class="send-btn" onclick="sendMessage()">↑</button>
     </div>
+    `}
   </div>
   `;
 }
@@ -2179,8 +2310,8 @@ function renderDashboard() {
       <div class="activity-item">
         <div class="activity-icon">💬</div>
         <div class="activity-info">
-          <div class="activity-title">Chat with ${p.name}</div>
-          <div class="activity-time">${p.city}, ${p.country} · ${msgs.length} messages</div>
+          <div class="activity-title">Chat with ${escapeHtml(p.name)}</div>
+          <div class="activity-time">${escapeHtml(p.city)}, ${escapeHtml(p.country)} · ${msgs.length} messages</div>
         </div>
         <button onclick="openChat(${p.id});goTo('chat')" style="background:var(--accent);border:none;color:white;padding:6px 14px;border-radius:100px;font-size:12px;cursor:pointer;font-family:'Inter',sans-serif;">Open</button>
       </div>
@@ -2199,15 +2330,15 @@ function renderProfilePage() {
     <div class="profile-hero">
       <div style="position:relative;flex-shrink:0;">
         ${state.currentUser.photoURL
-          ? `<img class="profile-hero-photo" src="${state.currentUser.photoURL}" alt="You" style="object-fit:cover;">`
-          : `<div class="profile-hero-photo" style="background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;color:white;">${(state.currentUser.name||'?')[0].toUpperCase()}</div>`
+          ? `<img class="profile-hero-photo" src="${safeImageUrl(state.currentUser.photoURL)}" alt="You" style="object-fit:cover;">`
+          : `<div class="profile-hero-photo" style="background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;color:white;">${escapeHtml((state.currentUser.name||'?')[0].toUpperCase())}</div>`
         }
         <label for="user-photo-upload" style="position:absolute;bottom:0;right:0;width:28px;height:28px;background:var(--accent);border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:13px;border:2px solid var(--bg);">📷</label>
         <input type="file" id="user-photo-upload" accept="image/*" style="display:none;" onchange="uploadUserPhoto()">
       </div>
       <div>
-        <div class="profile-hero-name">${state.currentUser.name}</div>
-        <div class="profile-hero-email">${state.currentUser.email}</div>
+        <div class="profile-hero-name">${escapeHtml(state.currentUser.name)}</div>
+        <div class="profile-hero-email">${escapeHtml(state.currentUser.email)}</div>
         <div style="margin-top:6px;font-size:12px;color:var(--muted);">Tap 📷 to add a profile photo</div>
       </div>
     </div>
@@ -2216,15 +2347,15 @@ function renderProfilePage() {
       <div class="form-section-title">Personal Information</div>
       <div class="form-group">
         <label class="form-label">Full Name</label>
-        <input type="text" class="form-input" id="edit-name" value="${state.currentUser.name}">
+        <input type="text" class="form-input" id="edit-name" value="${escapeHtml(state.currentUser.name)}">
       </div>
       <div class="form-group">
         <label class="form-label">Email</label>
-        <input type="email" class="form-input" id="edit-email" value="${state.currentUser.email}">
+        <input type="email" class="form-input" id="edit-email" value="${escapeHtml(state.currentUser.email)}">
       </div>
       <div class="form-group">
         <label class="form-label">Bio</label>
-        <textarea class="form-input" id="edit-bio" rows="3" placeholder="Tell people about yourself...">${state.currentUser.bio||''}</textarea>
+        <textarea class="form-input" id="edit-bio" rows="3" placeholder="Tell people about yourself...">${escapeHtml(state.currentUser.bio||'')}</textarea>
       </div>
       <button class="btn-save" onclick="saveProfile()">Save Changes</button>
     </div>
@@ -2251,6 +2382,12 @@ function renderProfilePage() {
         </div>
         <div style="font-size:20px;color:var(--accent2);">→</div>
       </div>
+    </div>
+
+    <div class="form-section">
+      <div class="form-section-title">Privacy and account</div>
+      <p style="font-size:13px;color:var(--muted);">View the <a href="/privacy.html">Privacy Notice</a> and <a href="/terms.html">Terms of Service</a>.</p>
+      ${state.deletionRequestPending ? '<p>Account deletion request submitted for review.</p>' : '<button class="btn-close" onclick="requestAccountDeletion()">Request account deletion</button>'}
     </div>
   </div>
   `;
@@ -2283,7 +2420,7 @@ function renderReferPage() {
     <div class="form-section">
       <div class="form-section-title">Your Referral Link</div>
       <div style="display:flex;gap:8px;margin-bottom:14px;">
-        <input type="text" class="form-input" id="referral-link" value="${getReferralLink()}" readonly style="font-size:12px;">
+        <input type="text" class="form-input" id="referral-link" value="${escapeHtml(getReferralLink())}" readonly style="font-size:12px;">
         <button class="btn-save" onclick="copyReferralLink()" style="white-space:nowrap;flex-shrink:0;">Copy</button>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
@@ -2334,16 +2471,21 @@ async function doSignup() {
   const name = document.getElementById('signup-name')?.value?.trim();
   const email = document.getElementById('signup-email')?.value?.trim();
   const pass = document.getElementById('signup-pass')?.value;
+  const ageConfirmed = document.getElementById('signup-age-confirm')?.checked;
   if (!name || !email || !pass) { state.authError = 'Please fill in all fields'; render(); return; }
   if (pass.length < 8) { state.authError = 'Password must be at least 8 characters'; render(); return; }
+  if (!ageConfirmed) { state.authError = 'You must confirm that you are at least 18 years old to sign up.'; render(); return; }
 
   state.authLoading = true;
+  state.signupInProgress = true;
   state.authError = null;
   render();
 
   try {
     if (!window.CGAuth) throw new Error('Auth not ready, please wait a moment and try again');
     const user = await window.CGAuth.signUp(name, email, pass);
+    await window.CGFirestore.saveAgeConfirmation(user);
+    state.ageConfirmed = true;
     state.currentUser = { name: user.name, email: user.email, uid: user.uid, bio: '' };
     state.view = 'home';
     showToast('🎉 Welcome to ConnectGlobal!');
@@ -2351,7 +2493,9 @@ async function doSignup() {
     recordReferralIfPresent();
   } catch(e) {
     state.authError = friendlyAuthError(e);
+    if (!state.currentUser && window.CGAuth?.auth?.currentUser) await window.CGAuth.logOut().catch(() => {});
   }
+  state.signupInProgress = false;
   state.authLoading = false;
   render();
 }
@@ -2363,25 +2507,40 @@ function recordReferralIfPresent() {
     const params = new URLSearchParams(window.location.search);
     const refCode = params.get('ref');
     if (!refCode || !window.CGFirestore) return;
-    window.CGFirestore.recordReferral(refCode, state.currentUser.email)
+    window.CGFirestore.recordReferral(refCode)
       .then(bonusCredited => {
         if (bonusCredited) {
           showToast('🎉 You earned a KSh 10 referral bonus!');
           render();
         }
       })
-      .catch(e => console.log(e));
-  } catch(e) { console.log('Referral record error:', e); }
+      .catch(() => showToast('Could not apply the referral code. Please contact support.'));
+  } catch(e) {
+    console.error('Referral record error:', e);
+    showToast('Could not apply the referral code. Please contact support.');
+  }
 }
 
 async function doGoogleSignIn() {
+  const ageConfirmed = document.getElementById('signup-age-confirm')?.checked;
   state.authLoading = true;
+  state.googleSignInInProgress = true;
   state.authError = null;
   render();
 
   try {
     if (!window.CGAuth) throw new Error('Auth not ready, please wait a moment and try again');
     const user = await window.CGAuth.signInWithGoogle();
+    if (user.isNewUser && !ageConfirmed) {
+      await window.CGAuth.logOut();
+      state.authTab = 'signup';
+      state.authError = 'Confirm that you are at least 18 years old before creating an account with Google.';
+      return;
+    }
+    if (user.isNewUser) {
+      await window.CGFirestore.saveAgeConfirmation(user);
+      state.ageConfirmed = true;
+    }
     state.currentUser = { name: user.name, email: user.email, uid: user.uid, photoURL: user.photoURL, bio: '' };
     state.view = 'home';
     showToast('🎉 Welcome to ConnectGlobal!');
@@ -2389,9 +2548,12 @@ async function doGoogleSignIn() {
     recordReferralIfPresent();
   } catch(e) {
     state.authError = friendlyAuthError(e);
+  } finally {
+    if (!state.currentUser && window.CGAuth?.auth?.currentUser) await window.CGAuth.logOut().catch(() => {});
+    state.googleSignInInProgress = false;
+    state.authLoading = false;
+    render();
   }
-  state.authLoading = false;
-  render();
 }
 
 async function doForgotPassword() {
@@ -2424,6 +2586,9 @@ function doLogout() {
   if (window.CGAuth) window.CGAuth.logOut().catch(()=>{});
   state.view = 'auth';
   state.currentUser = null;
+  state.conversations = {};
+  state.conversationDocIds = {};
+  state.messageCounts = {};
   render();
 }
 
@@ -2455,14 +2620,129 @@ function startChat(profileId) {
     state.messageCounts[profileId] = 0;
   }
   state.selectedProfile = null;
+  openChat(profileId);
+}
+
+function openChat(profileId) {
+  if (!state.ageConfirmed) {
+    state.showAgeGate = true;
+    state.selectedProfile = null;
+    render();
+    return;
+  }
+  if (!state.fictionalNoticeAcknowledged) {
+    state.pendingChatId = Number(profileId);
+    state.showFictionNotice = true;
+    state.selectedProfile = null;
+    render();
+    return;
+  }
   state.activeChat = profileId;
+  state.selectedProfile = null;
   state.view = 'chat';
   render();
 }
 
-function openChat(profileId) {
-  state.activeChat = profileId;
+async function confirmAgeGate() {
+  if (!document.getElementById('age-gate-confirm')?.checked) {
+    showToast('Please confirm that you are at least 18 years old.');
+    return;
+  }
+  try {
+    await window.CGFirestore.saveAgeConfirmation({
+      uid: state.currentUser.uid,
+      email: state.currentUser.email,
+      name: state.currentUser.name
+    });
+    state.ageConfirmed = true;
+    state.showAgeGate = false;
+    render();
+  } catch (error) {
+    showToast('Could not save your age confirmation. Please try again.');
+  }
+}
+
+async function acknowledgeFictionNotice() {
+  try {
+    await window.CGFirestore.acknowledgeFictionNotice(state.currentUser.uid);
+    state.fictionalNoticeAcknowledged = true;
+    state.showFictionNotice = false;
+    const profileId = state.pendingChatId;
+    state.pendingChatId = null;
+    if (profileId !== null) openChat(profileId);
+    else render();
+  } catch (error) {
+    showToast('Could not save the notice confirmation. Please try again.');
+  }
+}
+
+async function toggleBlockProfile(profileId) {
+  const isBlocked = state.blockedProfiles.includes(Number(profileId));
+  const profile = getProfile(profileId);
+  const action = isBlocked ? 'unblock' : 'block';
+  if (!confirm(`${isBlocked ? 'Unblock' : 'Block'} ${profile?.name || 'this profile'}? ${isBlocked ? 'Messages will be allowed again.' : 'Chat messages in both directions will stop.'}`)) return;
+  try {
+    if (isBlocked) {
+      await window.CGFirestore.unblockProfile(state.currentUser.uid, profileId);
+      state.blockedProfiles = state.blockedProfiles.filter(id => id !== Number(profileId));
+    } else {
+      await window.CGFirestore.blockProfile(state.currentUser.uid, profileId);
+      state.blockedProfiles = [...state.blockedProfiles, Number(profileId)];
+    }
+    render();
+  } catch (error) {
+    showToast(`Could not ${action} this profile. Please try again.`);
+  }
+}
+
+function openReportDialog(profileId, messageIndex = null) {
+  state.reportDialog = { profileId: Number(profileId), messageIndex };
+  state.reportReason = 'other';
+  state.reportDetails = '';
   render();
+}
+
+async function submitReport() {
+  const dialog = state.reportDialog;
+  if (!dialog) return;
+  const profile = getProfile(dialog.profileId);
+  const message = dialog.messageIndex === null
+    ? null
+    : state.conversations[dialog.profileId]?.[dialog.messageIndex];
+  const report = {
+    reporterUid: state.currentUser.uid,
+    reporterName: state.currentUser.name,
+    profileId: dialog.profileId,
+    profileName: profile?.name || 'Unknown profile',
+    reason: state.reportReason,
+    details: state.reportDetails.trim()
+  };
+  if (profile?.ownerUid) report.targetUid = profile.ownerUid;
+  if (message) {
+    report.messageId = String(dialog.messageIndex);
+    report.messageText = String(message.content || '').slice(0, 2000);
+  }
+  try {
+    await window.CGFirestore.createReport(report);
+    state.reportDialog = null;
+    showToast('Report submitted. Our team will review it.');
+    render();
+  } catch (error) {
+    showToast('Could not submit report. Please try again.');
+  }
+}
+
+async function requestAccountDeletion() {
+  if (!confirm('Submit a request to delete your ConnectGlobal account and associated data? Some records may need to be retained where required by law.')) return;
+  try {
+    const token = await window.CGAuth.auth.currentUser.getIdToken();
+    await window.CGFirestore.requestAccountDeletion(token);
+    state.deletionRequestPending = true;
+    showToast('Account deletion request submitted.');
+    render();
+  } catch (error) {
+    showToast('Could not submit your deletion request. Please try again.');
+  }
 }
 
 function handleChatKey(e) {
@@ -2484,6 +2764,10 @@ async function sendChatPhoto() {
 
   const profileId = state.activeChat;
   const profile = getProfile(profileId);
+  if (state.suspended || !state.ageConfirmed || state.blockedProfiles.includes(Number(profileId))) {
+    showToast('This conversation is not available for sending messages.');
+    return;
+  }
 
   // Check paywall first
   const count = state.messageCounts[profileId] || 0;
@@ -2532,6 +2816,10 @@ function sendMessage() {
   
   const profileId = state.activeChat;
   const profile = getProfile(profileId);
+  if (state.suspended || !state.ageConfirmed || state.blockedProfiles.includes(Number(profileId))) {
+    showToast('This conversation is not available for sending messages.');
+    return;
+  }
   
   // Check paywall — unlock status is synced live from Firestore into state.unlockedProfiles
   const count = state.messageCounts[profileId] || 0;
@@ -2559,7 +2847,7 @@ function sendMessage() {
 
 function saveConversationToFirestore(profileId, profile) {
   if (!window.CGFirestore || !state.currentUser) return;
-  window.CGFirestore.saveConversation(state.currentUser.email, profileId, {
+  window.CGFirestore.saveConversation(state.currentUser.uid, profileId, {
     userId: state.currentUser.uid,
     userName: state.currentUser.name,
     userEmail: state.currentUser.email,
@@ -2567,6 +2855,8 @@ function saveConversationToFirestore(profileId, profile) {
     profilePhoto: profile.photo,
     profileCountry: profile.country,
     messages: state.conversations[profileId] || []
+  }, state.conversationDocIds[profileId]).then((documentId) => {
+    state.conversationDocIds[profileId] = documentId;
   }).catch(e => console.log('Firestore save error:', e));
 }
 
@@ -2582,17 +2872,38 @@ function setupFirestoreListeners() {
   firestoreUnsubscribers.forEach(unsub => unsub());
   firestoreUnsubscribers = [];
 
-  const email = state.currentUser.email;
+  const uid = state.currentUser.uid;
 
-  // Make sure this user's referral code is resolvable before anyone can use their link
-  try {
-    window.CGFirestore.registerReferralCode(getReferralCode(), email).catch(e => console.log('Referral code registration error:', e));
-  } catch(e) { console.log(e); }
+  const unsubAccount = window.CGFirestore.listenUserAccount(uid, (account) => {
+    state.ageConfirmed = account?.ageConfirmed === true;
+    state.showAgeGate = !state.ageConfirmed;
+    state.fictionalNoticeAcknowledged = Boolean(account?.fictionalNoticeAcknowledgedAt);
+    render();
+  });
+  firestoreUnsubscribers.push(unsubAccount);
+
+  const unsubDeletionRequest = window.CGFirestore.listenAccountDeletionRequest(uid, (request) => {
+    state.deletionRequestPending = request?.status === 'requested';
+    render();
+  });
+  firestoreUnsubscribers.push(unsubDeletionRequest);
+
+  const unsubBlocks = window.CGFirestore.listenMyBlocks(uid, (profileIds) => {
+    state.blockedProfiles = profileIds.map(Number);
+    render();
+  });
+  firestoreUnsubscribers.push(unsubBlocks);
+
+  // Register this user's UID-derived referral code through the trusted server endpoint.
+  window.CGFirestore.registerReferralCode().catch(() => {
+    showToast('Your referral link could not be activated. Please contact support.');
+  });
 
   // Load ALL of this user's conversations upfront (fixes Messages tab being empty after re-login)
-  const unsubAllConvs = window.CGFirestore.listenUserConversations(email, (convs) => {
+  const unsubAllConvs = window.CGFirestore.listenUserConversations(state.currentUser.uid, (convs) => {
     Object.entries(convs).forEach(([profileId, data]) => {
       if (!data.messages) return;
+      state.conversationDocIds[profileId] = data._documentId;
       const localMsgs = state.conversations[profileId] || [];
       if (data.messages.length >= localMsgs.length) {
         state.conversations[profileId] = data.messages;
@@ -2653,7 +2964,7 @@ function setupFirestoreListeners() {
   firestoreUnsubscribers.push(unsubWithdraw);
 
   // Listen for referral stats
-  const unsubReferrals = window.CGFirestore.listenMyReferralStats(email, (stats) => {
+  const unsubReferrals = window.CGFirestore.listenMyReferralStats(uid, (stats) => {
     state.referralStats = stats;
     render();
   });
@@ -2784,9 +3095,8 @@ function saveProfile() {
 // ============================================================
 function getReferralCode() {
   const u = state.currentUser;
-  if (!u) return '';
-  // Use uid if available (Firebase), otherwise derive from email
-  const base = u.uid || u.email.split('@')[0];
+  if (!u?.uid) return '';
+  const base = u.uid;
   // Short, URL-safe code: first 8 chars, alphanumeric only
   return base.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toUpperCase();
 }
@@ -2975,6 +3285,7 @@ if (window.addEventListener) {
     // Restore session on page reload if user is already signed in
     if (window.CGAuth) {
       window.CGAuth.onAuthChange((user) => {
+        if (state.signupInProgress || state.googleSignInInProgress) return;
         if (user && state.view === 'auth') {
           state.currentUser = { name: user.name, email: user.email, uid: user.uid, photoURL: user.photoURL || null, bio: '' };
           state.view = 'home';
